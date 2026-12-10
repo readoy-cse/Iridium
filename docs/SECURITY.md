@@ -1,0 +1,19 @@
+# Security
+
+- Never persist passwords or private-key passphrases in local storage, profile exports, SQLite, logs, or diagnostics.
+- Remembered SSH passwords use the platform credential store (Windows Credential Manager, macOS Keychain, or Linux Secret Service). Android secure credential storage is not implemented.
+- The password form value is sent to the native save command only when the user explicitly enables remembering it; profile import/export keeps only known, non-secret profile fields.
+- Saved passwords are retrieved in Rust for SSH terminal sessions, held in zeroizing memory, and submitted once only when OpenSSH displays the expected host/user password prompt. Key passphrases remain interactive or are handled by ssh-agent.
+- Removing a password-authenticated host removes its associated saved password from the platform credential store.
+- Private key contents and passphrases are never read by Iridium; only the selected key file path is saved in the host profile and passed to OpenSSH.
+- Delegate SSH host-key verification to OpenSSH with `StrictHostKeyChecking=ask`; unknown hosts require user confirmation and changed host keys are rejected.
+- Avoid secrets in logs, errors, and diagnostics.
+- Restrict Tauri commands and capabilities to explicit required operations.
+- Validate and canonicalize file paths and connection inputs.
+- Local text-file access is user-selected and limited to regular UTF-8 text files of at most 4 MB; binary/NUL-containing files are rejected.
+- Remote text-file operations use OpenSSH SFTP batch mode with `StrictHostKeyChecking=yes` and `BatchMode=yes`, so only previously trusted host keys and key/SSH-agent authentication are accepted. A selected private-key path is used for SFTP as well; encrypted keys must be available through ssh-agent, and saved passwords are not supported for SFTP. Remote paths reject control characters and wildcard metacharacters; uploads use a uniquely named staging file before rename.
+- The port scanner accepts `localhost`, an IP address, or a domain name, one host per scan and any valid port range (1–65535); the user can stop a running scan. Unspecified, multicast, and broadcast addresses are rejected, domains are scanned on their first resolved address (IPv4 preferred). The UI does not show a permission warning, so users are responsible for scanning only hosts they own or are authorized to test. CIDR ranges and multi-host sweeps are not supported.
+- DNS lookup and WHOIS send queries only to the chosen resolver (or the WHOIS registry servers found through IANA referrals); the query text is validated and the WHOIS response size is capped. HTTP check and TLS certificate connect to the host the user types. HTTP check supports only http/https, rejects URLs containing credentials, caps headers (64 KB) and body reading (2 MiB), and follows at most 10 redirects. Certificates are verified against the bundled webpki-roots store; "Ignore TLS errors" and the TLS tool's untrusted fallback only skip verification to show what the server sent, and the UI says so. Wake-on-LAN broadcasts a 102-byte UDP magic packet. None of these tools store secrets; only recent target strings are kept in localStorage.
+- Ping and traceroute run the operating system's `ping` and `tracert`/`traceroute` programs without a shell. The target is validated and resolved to an IP address first, and only that address (never the typed text) is passed as an argument, so option or command injection through the target field is not possible. Counts and hop limits are capped (20 pings, 30 hops), only one run is active at a time, and the user can stop a run; leaving the page also stops it.
+
+Known limitations: saved SSH passwords are available only in the desktop app on Windows, macOS, and Linux. SSH host keys use the user's OpenSSH `known_hosts` file rather than an Iridium-managed store. Password-only remote text editing and Android secure credential storage are not implemented.

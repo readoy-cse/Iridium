@@ -1,0 +1,43 @@
+mod credentials;
+mod dns_lookup;
+mod net_tools;
+mod port_info;
+mod port_scan;
+mod terminal;
+mod text_files;
+mod wake_on_lan;
+mod web_check;
+mod whois_lookup;
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .manage(terminal::TerminalManager::default())
+        .manage(net_tools::NetToolState::default())
+        .invoke_handler(tauri::generate_handler![
+            port_scan::scan_ports,
+            net_tools::ping_host,
+            net_tools::trace_route,
+            net_tools::cancel_network_tool,
+            dns_lookup::dns_lookup,
+            whois_lookup::whois_lookup,
+            wake_on_lan::wake_on_lan,
+            web_check::http_check,
+            web_check::tls_check,
+            credentials::save_ssh_password,
+            credentials::delete_ssh_password,
+            terminal::create_terminal,
+            terminal::create_ssh_terminal,
+            terminal::write_terminal,
+            terminal::resize_terminal,
+            terminal::close_terminal,
+            text_files::read_text_file,
+            text_files::write_text_file,
+            text_files::read_remote_text_file,
+            text_files::write_remote_text_file,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}
