@@ -1,7 +1,7 @@
 import {
   Activity, Calculator, CircleAlert, Gauge, Globe, Info, LockKeyhole, Power, Route, ScanLine, ScrollText, ShieldCheck, type LucideIcon,
 } from "lucide-react";
-import { type ReactNode, useCallback, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 export type NetTool = "scan" | "ping" | "trace" | "dns" | "whois" | "http" | "tls" | "subnet" | "wol";
 export type NetGroup = "Connectivity" | "Lookup" | "Web" | "Utilities";
@@ -57,6 +57,49 @@ export function Stats({ items }: { items: { label: string; value: string; tone?:
           </div>
         ))}
       </div>
+    </div>
+  );
+}
+
+/**
+ * A labelled row of quick-pick chips. It stays on one line; chips that do not fit are
+ * hidden until the "+N more" button is pressed.
+ */
+export function ChipRow({ label, children }: { label: string; children: ReactNode }) {
+  const track = useRef<HTMLDivElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [hidden, setHidden] = useState(0);
+
+  const measure = useCallback(() => {
+    const element = track.current;
+    if (!element || expanded) return;
+    const edge = element.getBoundingClientRect().right;
+    let count = 0;
+    for (const child of Array.from(element.children)) {
+      if (child.getBoundingClientRect().right > edge + 1) count += 1;
+    }
+    setHidden(count);
+  }, [expanded]);
+
+  useLayoutEffect(measure);
+  useEffect(() => {
+    const element = track.current;
+    if (!element) return;
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [measure]);
+
+  const showToggle = expanded || hidden > 0;
+  return (
+    <div className={`net-chips${expanded ? " expanded" : ""}`} role="group" aria-label={label}>
+      <span className="net-chips-label">{label}</span>
+      <div className="net-chips-track" ref={track}>{children}</div>
+      {showToggle && (
+        <button type="button" className="net-chips-toggle" aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}>
+          {expanded ? "Less" : `+${hidden} more`}
+        </button>
+      )}
     </div>
   );
 }

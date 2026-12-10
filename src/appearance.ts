@@ -20,7 +20,15 @@ export interface AppearanceSettings {
   codeFont: CodeFontId;
   customCodeFont: string;
   codeFontSize: number;
+  /** Executable path of the default local shell; empty means the system default. */
+  defaultShell: string;
+  shellArgs: string;
+  cursorStyle: CursorStyle;
+  cursorBlink: boolean;
+  scrollback: number;
 }
+
+export type CursorStyle = "block" | "bar" | "underline";
 
 export interface ThemePreset {
   id: ThemeId;
@@ -144,6 +152,11 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = {
   codeFont: "cascadia-code",
   customCodeFont: "",
   codeFontSize: 14,
+  defaultShell: "",
+  shellArgs: "",
+  cursorStyle: "block",
+  cursorBlink: true,
+  scrollback: 5000,
 };
 
 export const UI_FONT_OPTIONS: { id: UiFontId; label: string }[] = [
@@ -209,6 +222,11 @@ export function normalizeAppearance(value: unknown): AppearanceSettings {
     codeFontSize: typeof value.codeFontSize === "number" && allowedSizes.includes(value.codeFontSize)
       ? value.codeFontSize
       : DEFAULT_APPEARANCE.codeFontSize,
+    defaultShell: typeof value.defaultShell === "string" && value.defaultShell.length <= 4096 && !/[\u0000-\u001f]/.test(value.defaultShell) ? value.defaultShell : "",
+    shellArgs: typeof value.shellArgs === "string" && value.shellArgs.length <= 1024 && !/[\u0000-\u001f]/.test(value.shellArgs) ? value.shellArgs : "",
+    cursorStyle: value.cursorStyle === "bar" || value.cursorStyle === "underline" ? value.cursorStyle : "block",
+    cursorBlink: typeof value.cursorBlink === "boolean" ? value.cursorBlink : true,
+    scrollback: typeof value.scrollback === "number" && [1000, 5000, 10000, 50000].includes(value.scrollback) ? value.scrollback : 5000,
   };
 }
 

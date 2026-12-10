@@ -1,19 +1,64 @@
 use crate::credentials;
+use crate::telnet::{self, TelnetFilter};
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 use serde::Serialize;
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
+    net::{Shutdown, TcpStream, ToSocketAddrs},
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 use tauri::{AppHandle, Emitter, State};
 use zeroize::Zeroizing;
 
+/// Shared state of a Telnet connection (socket plus window-size reporting).
+struct TelnetLink {
+    stream: Mutex<TcpStream>,
+    size: Mutex<(u16, u16)>,
+    naws: AtomicBool,
+}
+
+impl TelnetLink {
+    fn send_raw(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut stream = self
+            .stream
+            .lock()
+            .map_err(|_| io::Error::other("telnet socket lock failed"))?;
+        stream.write_all(bytes)
+    }
+
+    fn send_size(&self) -> io::Result<()> {
+        let (cols, rows) = *self
+            .size
+            .lock()
+            .map_err(|_| io::Error::other("telnet size lock failed"))?;
+        self.send_raw(&telnet::naws_packet(cols, rows))
+    }
+}
+
+struct TelnetWriter(Arc<TelnetLink>);
+
+impl Write for TelnetWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.send_raw(&telnet::encode_input(buf))?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 pub struct TerminalSession {
-    master: Box<dyn MasterPty>,
+    master: Option<Box<dyn MasterPty>>,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
-    child: Box<dyn Child + Send + Sync>,
+    child: Option<Box<dyn Child + Send + Sync>>,
+    telnet: Option<Arc<TelnetLink>>,
 }
 
 pub struct TerminalManager {
@@ -39,7 +84,31 @@ struct TerminalExit {
     session_id: String,
 }
 
-fn shell_command(kind: Option<&str>) -> CommandBuilder {
+/// A shell chosen in Settings: an executable path (or a command on PATH) plus arguments.
+fn custom_shell(path: &str, args: &[String]) -> Result<CommandBuilder, String> {
+    crate::shells::validate_shell(path)?;
+    let mut command = CommandBuilder::new(path);
+    let stem = Path::new(path)
+        .file_stem()
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    if args.is_empty() && matches!(stem.as_str(), "pwsh" | "powershell") {
+        command.arg("-NoLogo");
+    }
+    for arg in args.iter().filter(|arg| !arg.chars().any(char::is_control)) {
+        command.arg(arg);
+    }
+    Ok(command)
+}
+
+fn shell_command(kind: Option<&str>, args: &[String]) -> Result<CommandBuilder, String> {
+    if let Some(path) = kind.filter(|kind| !matches!(*kind, "" | "pwsh" | "wsl" | "cmd")) {
+        return custom_shell(path, args);
+    }
+    Ok(builtin_shell(kind))
+}
+
+fn builtin_shell(kind: Option<&str>) -> CommandBuilder {
     #[cfg(windows)]
     {
         match kind {
@@ -293,9 +362,10 @@ fn spawn_terminal(
     });
 
     let session = TerminalSession {
-        master: pair.master,
+        master: Some(pair.master),
         writer,
-        child,
+        child: Some(child),
+        telnet: None,
     };
 
     let mut sessions = manager
@@ -311,8 +381,10 @@ pub fn create_terminal(
     app: AppHandle,
     manager: State<'_, TerminalManager>,
     shell: Option<String>,
+    shell_args: Option<Vec<String>>,
 ) -> Result<String, String> {
-    spawn_terminal(app, &manager, shell_command(shell.as_deref()), None, None)
+    let command = shell_command(shell.as_deref(), &shell_args.unwrap_or_default())?;
+    spawn_terminal(app, &manager, command, None, None)
 }
 
 #[tauri::command]
@@ -356,6 +428,140 @@ pub fn create_ssh_terminal(
     )
 }
 
+/// Converts bytes to text, keeping an incomplete trailing UTF-8 sequence in `pending`.
+fn take_utf8(pending: &mut Vec<u8>, incoming: &[u8]) -> String {
+    pending.extend_from_slice(incoming);
+    match std::str::from_utf8(pending) {
+        Ok(text) => {
+            let text = text.to_string();
+            pending.clear();
+            text
+        }
+        Err(error) if error.error_len().is_none() => {
+            let valid = error.valid_up_to();
+            let text = String::from_utf8_lossy(&pending[..valid]).to_string();
+            pending.drain(..valid);
+            text
+        }
+        Err(_) => {
+            let text = String::from_utf8_lossy(pending).to_string();
+            pending.clear();
+            text
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn create_telnet_terminal(
+    host: String,
+    port: u16,
+    app: AppHandle,
+    manager: State<'_, TerminalManager>,
+) -> Result<String, String> {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Enter a valid Telnet host name or IP address.".to_string());
+    }
+    if port == 0 {
+        return Err("Telnet port must be between 1 and 65535.".to_string());
+    }
+
+    let target = host.clone();
+    let stream = tauri::async_runtime::spawn_blocking(move || -> Result<TcpStream, String> {
+        let addresses = (target.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|error| format!("Could not resolve {target}: {error}"))?;
+        let mut last_error = None;
+        for address in addresses {
+            match TcpStream::connect_timeout(&address, Duration::from_secs(10)) {
+                Ok(stream) => return Ok(stream),
+                Err(error) => last_error = Some(error),
+            }
+        }
+        Err(match last_error {
+            Some(error) => format!("Could not connect to {target}:{port}: {error}"),
+            None => format!("No address found for {target}"),
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+
+    let _ = stream.set_nodelay(true);
+    let mut reader = stream.try_clone().map_err(|error| error.to_string())?;
+    let link = Arc::new(TelnetLink {
+        stream: Mutex::new(stream),
+        size: Mutex::new((80, 24)),
+        naws: AtomicBool::new(false),
+    });
+    let writer: Arc<Mutex<Box<dyn Write + Send>>> =
+        Arc::new(Mutex::new(Box::new(TelnetWriter(Arc::clone(&link)))));
+    let session_id = format!(
+        "terminal-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .as_nanos()
+    );
+
+    let thread_link = Arc::clone(&link);
+    let thread_id = session_id.clone();
+    std::thread::spawn(move || {
+        let mut buffer = [0u8; 4096];
+        let mut filter = TelnetFilter::default();
+        let mut pending = Vec::new();
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    let (mut data, mut replies) = (Vec::new(), Vec::new());
+                    filter.feed(&buffer[..count], &mut data, &mut replies);
+                    if !replies.is_empty() {
+                        let _ = thread_link.send_raw(&replies);
+                    }
+                    if filter.naws_requested {
+                        filter.naws_requested = false;
+                        thread_link.naws.store(true, Ordering::SeqCst);
+                        let _ = thread_link.send_size();
+                    }
+                    let text = take_utf8(&mut pending, &data);
+                    if !text.is_empty() {
+                        let _ = app.emit(
+                            "terminal-output",
+                            TerminalOutput {
+                                session_id: thread_id.clone(),
+                                data: text,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+        let _ = app.emit(
+            "terminal-output",
+            TerminalOutput {
+                session_id: thread_id.clone(),
+                data: "\r\n[Connection closed by remote host]\r\n".to_string(),
+            },
+        );
+        let _ = app.emit("terminal-exit", TerminalExit { session_id: thread_id });
+    });
+
+    let session = TerminalSession {
+        master: None,
+        writer,
+        child: None,
+        telnet: Some(link),
+    };
+    manager
+        .sessions
+        .lock()
+        .map_err(|_| "Terminal state lock failed".to_string())?
+        .insert(session_id.clone(), session);
+    Ok(session_id)
+}
+
 #[tauri::command]
 pub fn write_terminal(
     session_id: String,
@@ -392,15 +598,25 @@ pub fn resize_terminal(
     let session = sessions
         .get(&session_id)
         .ok_or_else(|| "Terminal session not found".to_string())?;
-    session
-        .master
-        .resize(PtySize {
-            rows,
-            cols,
-            pixel_width: 0,
-            pixel_height: 0,
-        })
-        .map_err(|error| error.to_string())
+    if let Some(link) = &session.telnet {
+        if let Ok(mut size) = link.size.lock() {
+            *size = (cols, rows);
+        }
+        if link.naws.load(Ordering::SeqCst) {
+            link.send_size().map_err(|error| error.to_string())?;
+        }
+    }
+    match &session.master {
+        Some(master) => master
+            .resize(PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .map_err(|error| error.to_string()),
+        None => Ok(()),
+    }
 }
 
 #[tauri::command]
@@ -413,7 +629,14 @@ pub fn close_terminal(
         .lock()
         .map_err(|_| "Terminal state lock failed".to_string())?;
     if let Some(mut session) = sessions.remove(&session_id) {
-        session.child.kill().map_err(|error| error.to_string())?;
+        if let Some(link) = &session.telnet {
+            if let Ok(stream) = link.stream.lock() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        }
+        if let Some(child) = session.child.as_mut() {
+            child.kill().map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }

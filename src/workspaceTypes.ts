@@ -1,4 +1,5 @@
 import type { LocalShell, TerminalConnection } from "./TerminalView";
+import type { NetTool } from "./netShared";
 
 export type PaneId = "left" | "right";
 
@@ -8,6 +9,7 @@ export interface WorkspaceHost {
   address: string;
   username: string;
   port: number;
+  protocol: "ssh" | "telnet";
   authMethod: "agent" | "password" | "privateKey";
   privateKeyPath?: string;
 }
@@ -15,6 +17,7 @@ export interface WorkspaceHost {
 interface WorkspaceTabBase {
   id: string;
   title: string;
+  pinned?: boolean;
 }
 
 export interface TerminalTab extends WorkspaceTabBase {
@@ -34,4 +37,16 @@ export interface EditorTab extends WorkspaceTabBase {
   dirty: boolean;
 }
 
-export type WorkspaceTab = TerminalTab | EditorTab;
+export interface NetworkTab extends WorkspaceTabBase {
+  kind: "network";
+  tool: NetTool;
+}
+
+export type PageId = "home" | "sftp" | "monitor" | "find" | "folders" | "sessions";
+
+export interface PageTab extends WorkspaceTabBase {
+  kind: "page";
+  page: PageId;
+}
+
+export type WorkspaceTab = TerminalTab | EditorTab | NetworkTab | PageTab;

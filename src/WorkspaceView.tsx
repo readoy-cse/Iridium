@@ -7,19 +7,28 @@ import {
   useState,
   type ChangeEvent,
   type FormEvent,
+  type ReactNode,
 } from "react";
 import {
   FileCode,
+  House,
+  Pin,
   Plus,
   SquareTerminal,
   X,
 } from "lucide-react";
+import { invoke } from "@tauri-apps/api/core";
 import { open as chooseOpen } from "@tauri-apps/plugin-dialog";
+import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import NetworkTools from "./NetworkTools";
+import NetworkExtras from "./NetworkExtras";
+import { isExtraTool, NET_TOOLS, type NetTool } from "./netShared";
 import { FileEditor } from "./FileEditor";
 import { TerminalView, type LocalShell, type TerminalConnection } from "./TerminalView";
 import type { AppearanceSettings } from "./appearance";
 import type {
   EditorTab,
+  PageId,
   PaneId,
   WorkspaceHost,
   WorkspaceTab,
@@ -36,12 +45,29 @@ type PaneState = {
   activeTabId: string | null;
 };
 
+export interface OpenTerminalInfo {
+  tabId: string;
+  title: string;
+  kind: "local" | "ssh" | "telnet";
+}
+
 export interface WorkspaceViewHandle {
   openTerminal: (connection?: TerminalConnection, shell?: LocalShell) => void;
+  openNetworkTool: (tool: NetTool) => void;
+  openPage: (page: PageId) => void;
+  listTerminals: () => OpenTerminalInfo[];
+  sendToTerminals: (tabIds: string[], text: string) => Promise<number>;
   openLocalFile: () => void;
   openRemoteFile: () => void;
   newTextFile: () => void;
   toggleSplit: () => void;
+  openFilePath: (path: string) => void;
+  renamePath: (from: string, to: string) => void;
+  deletePath: (path: string) => void;
+}
+
+function normalisePath(path: string) {
+  return path.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
 function isTauriApp() {
@@ -51,6 +77,11 @@ function isTauriApp() {
 function fileName(path: string) {
   const parts = path.split(/[\\/]/).filter(Boolean);
   return parts[parts.length - 1] ?? path;
+}
+
+function NetworkTabIcon({ tool }: { tool: NetTool }) {
+  const Glyph = (NET_TOOLS.find((item) => item.id === tool) ?? NET_TOOLS[0]).icon;
+  return <Glyph />;
 }
 
 function initialPanes(): Record<PaneId, PaneState> {
@@ -70,8 +101,14 @@ export const WorkspaceView = forwardRef<
     onAddHost: () => void;
     onActivate: () => void;
     onNotice: (message: string) => void;
+    onActiveFileChange?: (path: string | null) => void;
+    onActiveNetToolChange?: (tool: NetTool | null) => void;
+    onActivePageChange?: (page: PageId | null) => void;
+    renderPage: (page: PageId) => ReactNode;
+    workspaceFolder?: string | null;
+    onRevealInExplorer?: (path: string) => void;
   }
->(function WorkspaceView({ appearance, hosts, visible, onSplitChange, onAddHost, onActivate, onNotice }, ref) {
+>(function WorkspaceView({ appearance, hosts, visible, onSplitChange, onAddHost, onActivate, onNotice, onActiveFileChange, onActiveNetToolChange, onActivePageChange, renderPage, workspaceFolder, onRevealInExplorer }, ref) {
   const [panes, setPanes] = useState<Record<PaneId, PaneState>>(initialPanes);
   const [activePaneId, setActivePaneId] = useState<PaneId>("left");
   const [split, setSplit] = useState(false);
@@ -83,6 +120,9 @@ export const WorkspaceView = forwardRef<
   const browserFileRef = useRef<HTMLInputElement>(null);
   const browserOpenPaneRef = useRef<PaneId>("left");
   const toggleSplit = useCallback(() => setSplit((current) => !current), []);
+  const sessionIds = useRef(new Map<string, string>());
+  const panesRef = useRef(panes);
+  panesRef.current = panes;
 
   const addTab = useCallback((tab: WorkspaceTab, paneId: PaneId = activePaneId) => {
     setPanes((current) => ({
@@ -98,7 +138,9 @@ export const WorkspaceView = forwardRef<
 
   const activeVisiblePane: PaneId = split ? activePaneId : "left";
   const openTerminal = useCallback((connection?: TerminalConnection, paneId = activeVisiblePane, shell?: LocalShell) => {
-    const shellTitle = shell === "pwsh" ? "PowerShell" : shell === "cmd" ? "Command Prompt" : shell === "wsl" ? "WSL" : "Local Terminal";
+    const chosen = shell ?? (appearance.defaultShell.trim() || undefined);
+    const shellTitle = chosen === "pwsh" ? "PowerShell" : chosen === "cmd" ? "Command Prompt" : chosen === "wsl" ? "WSL"
+      : chosen ? (chosen.split(/[\\/]/).pop() ?? chosen).replace(/\.exe$/i, "") : "Local Terminal";
     addTab({
       id: crypto.randomUUID(),
       kind: "terminal",
@@ -106,7 +148,62 @@ export const WorkspaceView = forwardRef<
       connection,
       shell,
     }, paneId);
-  }, [activeVisiblePane, addTab]);
+  }, [activeVisiblePane, addTab, appearance.defaultShell]);
+
+  const openNetworkTool = useCallback((tool: NetTool) => {
+    for (const paneId of ["left", "right"] as const) {
+      const existing = panesRef.current[paneId].tabs.find((tab) => tab.kind === "network" && tab.tool === tool);
+      if (existing) {
+        setPanes((current) => ({ ...current, [paneId]: { ...current[paneId], activeTabId: existing.id } }));
+        setActivePaneId(paneId);
+        onActivate();
+        return;
+      }
+    }
+    const info = NET_TOOLS.find((item) => item.id === tool);
+    addTab({ id: crypto.randomUUID(), kind: "network", title: info?.label ?? "Network tool", tool }, activeVisiblePane);
+  }, [activeVisiblePane, addTab, onActivate]);
+
+  const openPage = useCallback((page: PageId) => {
+    for (const paneId of ["left", "right"] as const) {
+      const existing = panesRef.current[paneId].tabs.find((tab) => tab.kind === "page" && tab.page === page);
+      if (existing) {
+        setPanes((current) => ({ ...current, [paneId]: { ...current[paneId], activeTabId: existing.id } }));
+        setActivePaneId(paneId);
+        onActivate();
+        return;
+      }
+    }
+    const title = page === "home" ? "Home" : page === "sftp" ? "SFTP" : page === "monitor" ? "Monitor" : page === "find" ? "Find" : page === "folders" ? "Folders" : "Sessions";
+    addTab({ id: crypto.randomUUID(), kind: "page", title, page }, "left");
+  }, [addTab, onActivate]);
+
+  const listTerminals = useCallback((): OpenTerminalInfo[] => {
+    const list: OpenTerminalInfo[] = [];
+    for (const paneId of ["left", "right"] as const) {
+      for (const tab of panesRef.current[paneId].tabs) {
+        if (tab.kind === "terminal" && sessionIds.current.has(tab.id)) {
+          list.push({ tabId: tab.id, title: tab.title, kind: tab.connection ? (tab.connection.protocol === "telnet" ? "telnet" : "ssh") : "local" });
+        }
+      }
+    }
+    return list;
+  }, []);
+
+  const sendToTerminals = useCallback(async (tabIds: string[], text: string) => {
+    let sent = 0;
+    for (const tabId of tabIds) {
+      const sessionId = sessionIds.current.get(tabId);
+      if (!sessionId) continue;
+      try {
+        await invoke("write_terminal", { sessionId, data: text });
+        sent += 1;
+      } catch {
+        /* the session ended; skip it */
+      }
+    }
+    return sent;
+  }, []);
 
   const newTextFile = useCallback((paneId = activeVisiblePane) => {
     addTab({
@@ -152,21 +249,101 @@ export const WorkspaceView = forwardRef<
       return;
     }
     setRemotePaneId(paneId);
-    setRemoteHostId(hosts[0]?.id ?? "");
+    setRemoteHostId(hosts.find((host) => host.protocol === "ssh")?.id ?? "");
     setRemotePath("");
     setRemoteError("");
     setRemoteFileOpen(true);
   }, [activeVisiblePane, hosts, onNotice]);
 
+  const openFilePath = useCallback((path: string) => {
+    const wanted = normalisePath(path);
+    for (const paneId of ["left", "right"] as const) {
+      const existing = panes[paneId].tabs.find((tab) => tab.kind === "editor" && tab.origin === "local" && tab.path && normalisePath(tab.path) === wanted);
+      if (existing) {
+        setPanes((current) => ({ ...current, [paneId]: { ...current[paneId], activeTabId: existing.id } }));
+        setActivePaneId(paneId);
+        onActivate();
+        return;
+      }
+    }
+    addTab({ id: crypto.randomUUID(), kind: "editor", title: fileName(path), origin: "local", path, dirty: false }, activeVisiblePane);
+  }, [panes, addTab, activeVisiblePane, onActivate]);
+
+  const renamePath = useCallback((from: string, to: string) => {
+    const source = normalisePath(from);
+    setPanes((current) => {
+      const remap = (pane: PaneState): PaneState => ({
+        ...pane,
+        tabs: pane.tabs.map((tab) => {
+          if (tab.kind !== "editor" || tab.origin !== "local" || !tab.path) return tab;
+          const normal = normalisePath(tab.path);
+          if (normal !== source && !normal.startsWith(source + "/")) return tab;
+          const path = to + tab.path.slice(from.length);
+          return { ...tab, path, title: fileName(path) };
+        }),
+      });
+      return { left: remap(current.left), right: remap(current.right) };
+    });
+  }, []);
+
+  const deletePath = useCallback((path: string) => {
+    const target = normalisePath(path);
+    setPanes((current) => {
+      const prune = (pane: PaneState): PaneState => {
+        const tabs = pane.tabs.filter((tab) => {
+          if (tab.kind !== "editor" || tab.origin !== "local" || !tab.path || tab.dirty) return true;
+          const normal = normalisePath(tab.path);
+          return normal !== target && !normal.startsWith(target + "/");
+        });
+        const activeTabId = tabs.some((tab) => tab.id === pane.activeTabId) ? pane.activeTabId : tabs[tabs.length - 1]?.id ?? null;
+        return { tabs, activeTabId };
+      };
+      return { left: prune(current.left), right: prune(current.right) };
+    });
+  }, []);
+
+  useEffect(() => {
+    const pane = panes[split ? activePaneId : "left"];
+    const tab = pane.tabs.find((item) => item.id === pane.activeTabId);
+    onActiveFileChange?.(tab?.kind === "editor" && tab.origin === "local" && tab.path ? tab.path : null);
+    onActiveNetToolChange?.(tab?.kind === "network" ? tab.tool : null);
+    onActivePageChange?.(tab?.kind === "page" ? tab.page : null);
+  }, [panes, split, activePaneId, onActiveFileChange, onActiveNetToolChange, onActivePageChange]);
+
   useImperativeHandle(ref, () => ({
+    openFilePath,
+    renamePath,
+    deletePath,
     openTerminal: (connection, shell) => openTerminal(connection, undefined, shell),
+    openNetworkTool,
+    openPage,
+    listTerminals,
+    sendToTerminals,
     openLocalFile: () => void openLocalFile(),
     openRemoteFile: () => openRemoteFile(),
     newTextFile: () => newTextFile(),
     toggleSplit,
-  }), [newTextFile, openLocalFile, openRemoteFile, openTerminal, toggleSplit]);
+  }), [newTextFile, openLocalFile, openRemoteFile, openTerminal, openNetworkTool, openPage, listTerminals, sendToTerminals, toggleSplit, openFilePath, renamePath, deletePath]);
 
   useEffect(() => onSplitChange(split), [onSplitChange, split]);
+
+  // Closing the last tab of a split pane collapses the split instead of showing a Home page there.
+  const previousCounts = useRef({ left: 0, right: 0 });
+  useEffect(() => {
+    const previous = previousCounts.current;
+    const left = panes.left.tabs.length;
+    const right = panes.right.tabs.length;
+    previousCounts.current = { left, right };
+    if (!split) return;
+    if (previous.right > 0 && right === 0) {
+      setSplit(false);
+      setActivePaneId("left");
+    } else if (previous.left > 0 && left === 0 && right > 0) {
+      setPanes((current) => ({ left: current.right, right: { tabs: [], activeTabId: null } }));
+      setSplit(false);
+      setActivePaneId("left");
+    }
+  }, [panes, split]);
 
   const openBrowserFile = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
@@ -224,6 +401,7 @@ export const WorkspaceView = forwardRef<
         username: host.username,
         port: host.port,
         label: host.name,
+        protocol: "ssh",
         authMethod: host.authMethod,
         privateKeyPath: host.privateKeyPath,
       },
@@ -276,6 +454,140 @@ export const WorkspaceView = forwardRef<
     }));
   };
 
+  /** Moves a tab to another position or pane. Components stay mounted, so terminals keep running. */
+  const moveTab = (fromPane: PaneId, tabId: string, toPane: PaneId, beforeId?: string) => {
+    if (beforeId === tabId) return;
+    setPanes((current) => {
+      const tab = current[fromPane].tabs.find((item) => item.id === tabId);
+      if (!tab) return current;
+      const sourceTabs = current[fromPane].tabs.filter((item) => item.id !== tabId);
+      const base = fromPane === toPane ? sourceTabs : [...current[toPane].tabs];
+      const index = beforeId ? base.findIndex((item) => item.id === beforeId) : -1;
+      const destTabs = [...base];
+      destTabs.splice(index < 0 ? destTabs.length : index, 0, tab);
+      if (fromPane === toPane) return { ...current, [toPane]: { ...current[toPane], tabs: destTabs } };
+      const sourceActive = current[fromPane].activeTabId === tabId ? sourceTabs[sourceTabs.length - 1]?.id ?? null : current[fromPane].activeTabId;
+      return {
+        ...current,
+        [fromPane]: { tabs: sourceTabs, activeTabId: sourceActive },
+        [toPane]: { tabs: destTabs, activeTabId: tabId },
+      };
+    });
+    if (toPane === "right") setSplit(true);
+    setActivePaneId(toPane);
+  };
+
+  const closeMany = (paneId: PaneId, ids: string[]) => {
+    const tabs = panes[paneId].tabs.filter((tab) => ids.includes(tab.id));
+    if (tabs.length === 0) return;
+    const dirty = tabs.filter((tab) => tab.kind === "editor" && tab.dirty);
+    if (dirty.length > 0 && !window.confirm(`Discard unsaved changes in ${dirty.length === 1 ? `"${dirty[0].title}"` : `${dirty.length} files`}?`)) return;
+    setPanes((current) => {
+      const remaining = current[paneId].tabs.filter((tab) => !ids.includes(tab.id));
+      const activeTabId = remaining.some((tab) => tab.id === current[paneId].activeTabId)
+        ? current[paneId].activeTabId
+        : remaining[remaining.length - 1]?.id ?? null;
+      return { ...current, [paneId]: { tabs: remaining, activeTabId } };
+    });
+  };
+
+  const togglePin = (paneId: PaneId, tabId: string) => {
+    setPanes((current) => {
+      const tabs = current[paneId].tabs.map((tab) => (tab.id === tabId ? { ...tab, pinned: !tab.pinned } : tab));
+      const target = tabs.find((tab) => tab.id === tabId);
+      const rest = tabs.filter((tab) => tab.id !== tabId);
+      const pinned = rest.filter((tab) => tab.pinned);
+      const loose = rest.filter((tab) => !tab.pinned);
+      const ordered = target?.pinned ? [...pinned, target, ...loose] : [...pinned, target!, ...loose];
+      return { ...current, [paneId]: { ...current[paneId], tabs: ordered } };
+    });
+  };
+
+  const tabFilePath = (tab: WorkspaceTab): string | null => (tab.kind === "editor" && tab.path ? tab.path : null);
+
+  const copyText = async (text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      onNotice("Copied to clipboard");
+    } catch {
+      onNotice("Could not copy to the clipboard.");
+    }
+  };
+
+  const relativePath = (tab: WorkspaceTab): string | null => {
+    const path = tabFilePath(tab);
+    if (!path) return null;
+    if (tab.kind === "editor" && tab.origin === "local" && workspaceFolder) {
+      const root = normalisePath(workspaceFolder);
+      if (normalisePath(path).startsWith(root + "/")) return path.slice(workspaceFolder.replace(/[\\/]+$/, "").length + 1);
+    }
+    return path;
+  };
+
+  const [tabMenu, setTabMenu] = useState<{ x: number; y: number; paneId: PaneId; tabId: string } | null>(null);
+  const [submenuOpen, setSubmenuOpen] = useState(false);
+  const [dragging, setDragging] = useState(false);
+
+  useEffect(() => {
+    document.querySelectorAll(".workspace-tab.active").forEach((element) => element.scrollIntoView({ block: "nearest", inline: "nearest" }));
+  }, [panes]);
+
+  // Pointer-based tab dragging: HTML5 drag and drop does not work in the Tauri window on Windows
+  // because the native file-drop handler is enabled.
+  type DropTarget = { paneId: PaneId; beforeId?: string };
+  const [dropTarget, setDropTarget] = useState<DropTarget | null>(null);
+  const [dragGhost, setDragGhost] = useState<{ x: number; y: number; title: string } | null>(null);
+  const justDragged = useRef(false);
+
+  const resolveDropTarget = (x: number, y: number): DropTarget | null => {
+    const element = document.elementFromPoint(x, y) as HTMLElement | null;
+    if (!element) return null;
+    if (element.closest(".split-drop-zone")) return { paneId: "right" };
+    const tabElement = element.closest<HTMLElement>(".workspace-tab[data-tab-id]");
+    if (tabElement) {
+      const paneId = tabElement.dataset.pane as PaneId;
+      const rect = tabElement.getBoundingClientRect();
+      if (x < rect.left + rect.width / 2) return { paneId, beforeId: tabElement.dataset.tabId };
+      const next = tabElement.nextElementSibling as HTMLElement | null;
+      return { paneId, beforeId: next?.dataset.tabId };
+    }
+    const owner = element.closest<HTMLElement>("[data-pane]");
+    return owner ? { paneId: owner.dataset.pane as PaneId } : null;
+  };
+
+  const startTabDrag = (event: React.PointerEvent, paneId: PaneId, tab: WorkspaceTab) => {
+    if (event.button !== 0 || (event.target as HTMLElement).closest(".workspace-tab-close")) return;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let active = false;
+    let target: DropTarget | null = null;
+    const onMove = (move: PointerEvent) => {
+      if (!active) {
+        if (Math.hypot(move.clientX - startX, move.clientY - startY) < 6) return;
+        active = true;
+        setDragging(true);
+      }
+      target = resolveDropTarget(move.clientX, move.clientY);
+      setDropTarget(target);
+      setDragGhost({ x: move.clientX, y: move.clientY, title: tab.title });
+    };
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      if (!active) return;
+      setDragging(false);
+      setDropTarget(null);
+      setDragGhost(null);
+      justDragged.current = true;
+      window.setTimeout(() => { justDragged.current = false; }, 0);
+      if (target) moveTab(paneId, tab.id, target.paneId, target.beforeId);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
+  };
+
   const closeActiveTab = () => {
     const activeTabId = panes[activePaneId].activeTabId;
     if (activeTabId) closeTab(activePaneId, activeTabId);
@@ -321,97 +633,196 @@ export const WorkspaceView = forwardRef<
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [visible, remoteFileOpen, panes, activePaneId, openLocalFile, newTextFile, toggleSplit]);
 
-  const selectedHostExists = hosts.some((host) => host.id === remoteHostId);
+  const sshHosts = hosts.filter((host) => host.protocol === "ssh");
+  const selectedHostExists = sshHosts.some((host) => host.id === remoteHostId);
 
   return (
     <div className="workspace-tabs">
       <div className={split ? "workspace-panes is-split" : "workspace-panes"}>
         {(["left", "right"] as const).map((paneId) => {
           const pane = panes[paneId];
-          const paneVisible = paneId === "left" || split;
+          if (paneId === "right" && !split) return null;
+          const column = paneId === "right" ? 2 : 1;
           return (
-            <section
-              className={`workspace-pane ${paneVisible ? "" : "workspace-pane-hidden"} ${activePaneId === paneId ? "focused" : ""}`}
-              key={paneId}
-              aria-label={paneId === "left" ? "Primary workspace pane" : "Secondary workspace pane"}
+            <div
+              className={`workspace-tab-strip ${paneId === "right" ? "right-pane" : ""} ${dropTarget?.paneId === paneId && !dropTarget.beforeId ? "drop-end" : ""}`}
+              data-pane={paneId}
+              key={`strip-${paneId}`}
+              style={{ gridColumn: column, gridRow: 1 }}
+              role="tablist"
+              aria-label={`${paneId} workspace tabs`}
               onMouseDown={() => setActivePaneId(paneId)}
+              onWheel={(event) => { if (event.deltaY && !event.shiftKey) event.currentTarget.scrollLeft += event.deltaY; }}
+              onDoubleClick={(event) => { if (event.target === event.currentTarget) openTerminal(undefined, paneId); }}
             >
-              <div className="workspace-tab-strip" role="tablist" aria-label={`${paneId} workspace tabs`}>
-                {pane.tabs.map((tab) => (
-                  <div className={`workspace-tab ${pane.activeTabId === tab.id ? "active" : ""}`} key={tab.id}>
-                    <button
-                      className="workspace-tab-select"
-                      type="button"
-                      role="tab"
-                      aria-selected={pane.activeTabId === tab.id}
-                      title={tab.title}
-                      onClick={() => selectTab(paneId, tab.id)}
-                    >
-                      {tab.kind === "editor" ? <FileCode /> : <SquareTerminal />}
-                      <span>{tab.title}</span>
-                      {tab.kind === "editor" && tab.dirty && <i aria-label="Unsaved changes" />}
-                    </button>
-                    <button
-                      className="workspace-tab-close"
-                      type="button"
-                      title={`Close ${tab.title}`}
-                      aria-label={`Close ${tab.title}`}
-                      onClick={() => closeTab(paneId, tab.id)}
-                    >
-                      <X />
-                    </button>
-                  </div>
-                ))}
-                {pane.tabs.length === 0 && <span className="workspace-empty-label">{paneId === "left" ? "Primary pane" : "Right pane"}</span>}
-                <button
-                  className="workspace-tab-add"
-                  type="button"
-                  title="New local terminal in this pane"
-                  aria-label={`New tab in ${paneId} pane`}
-                  onClick={() => openTerminal(undefined, paneId)}
+              {pane.tabs.map((tab) => (
+                <div
+                  className={`workspace-tab ${pane.activeTabId === tab.id ? "active" : ""} ${tab.pinned ? "pinned" : ""} ${dropTarget?.beforeId === tab.id ? "drop-before" : ""}`}
+                  key={tab.id}
+                  data-tab-id={tab.id}
+                  data-pane={paneId}
+                  onPointerDown={(event) => startTabDrag(event, paneId, tab)}
+                  onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); closeMany(paneId, [tab.id]); } }}
+                  onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    selectTab(paneId, tab.id);
+                    setSubmenuOpen(false);
+                    setTabMenu({ x: Math.min(event.clientX, window.innerWidth - 250), y: Math.min(event.clientY, window.innerHeight - 380), paneId, tabId: tab.id });
+                  }}
                 >
-                  <Plus />
-                </button>
+                  <button
+                    className="workspace-tab-select"
+                    type="button"
+                    role="tab"
+                    aria-selected={pane.activeTabId === tab.id}
+                    title={tab.title}
+                    onClick={() => { if (!justDragged.current) selectTab(paneId, tab.id); }}
+                  >
+                    {tab.kind === "editor" ? <FileCode /> : tab.kind === "network" ? <NetworkTabIcon tool={tab.tool} /> : tab.kind === "page" ? <House /> : <SquareTerminal />}
+                    <span>{tab.title}</span>
+                    {tab.kind === "editor" && tab.dirty && <i aria-label="Unsaved changes" />}
+                  </button>
+                  {tab.pinned ? (
+                    <button className="workspace-tab-close pinned-icon" type="button" title="Unpin" aria-label={`Unpin ${tab.title}`} onClick={() => togglePin(paneId, tab.id)}><Pin /></button>
+                  ) : (
+                    <button className="workspace-tab-close" type="button" title={`Close ${tab.title}`} aria-label={`Close ${tab.title}`} onClick={() => closeMany(paneId, [tab.id])}><X /></button>
+                  )}
+                </div>
+              ))}
+              <button
+                className="workspace-tab-add"
+                type="button"
+                title="New local terminal in this pane"
+                aria-label={`New tab in ${paneId} pane`}
+                onClick={() => openTerminal(undefined, paneId)}
+              >
+                <Plus />
+              </button>
+            </div>
+          );
+        })}
+
+        {(["left", "right"] as const).flatMap((paneId) => {
+          const pane = panes[paneId];
+          const paneVisible = paneId === "left" || split;
+          const column = paneId === "right" && split ? 2 : 1;
+          const surfaceProps = (tabActive: boolean) => ({
+            className: `workspace-tab-surface ${tabActive && paneVisible ? "active" : ""} ${paneId === "right" && split ? "right-pane" : ""} ${activePaneId === paneId ? "focused" : ""}`,
+            style: { gridColumn: column, gridRow: 2 },
+            onMouseDown: () => setActivePaneId(paneId),
+            "data-pane": paneId,
+          });
+          const surfaces = pane.tabs.map((tab) => {
+            const tabActive = pane.activeTabId === tab.id;
+            return (
+              <div {...surfaceProps(tabActive)} aria-hidden={!tabActive || !paneVisible} key={tab.id}>
+                {tab.kind === "terminal" ? (
+                  <TerminalView
+                    connection={tab.connection}
+                    shell={tab.shell}
+                    appearance={appearance}
+                    onSession={(sessionId) => {
+                      if (sessionId) sessionIds.current.set(tab.id, sessionId);
+                      else sessionIds.current.delete(tab.id);
+                    }}
+                  />
+                ) : tab.kind === "page" ? (
+                  <div className="network-tab">{renderPage(tab.page)}</div>
+                ) : tab.kind === "network" ? (
+                  <div className="network-tab">
+                    {isExtraTool(tab.tool)
+                      ? <NetworkExtras tool={tab.tool} />
+                      : <NetworkTools tool={tab.tool} hosts={hosts.map((host) => ({ name: host.name, address: host.address }))} />}
+                  </div>
+                ) : (
+                  <FileEditor
+                    tab={tab}
+                    appearance={appearance}
+                    onDirtyChange={(dirty) => updateEditorTab(paneId, tab.id, (current) => current.dirty === dirty ? current : { ...current, dirty })}
+                    onSaved={(document) => updateEditorTab(paneId, tab.id, (current) => ({
+                      ...current,
+                      ...document,
+                      connection: document.origin === "remote" ? current.connection : undefined,
+                      dirty: false,
+                    }))}
+                  />
+                )}
               </div>
-              <div className="workspace-pane-content">
-                {pane.tabs.map((tab) => {
-                  const tabActive = pane.activeTabId === tab.id;
-                  return (
-                    <div className={`workspace-tab-surface ${tabActive ? "active" : ""}`} aria-hidden={!tabActive} key={tab.id}>
-                      {tab.kind === "terminal" ? (
-                        <TerminalView connection={tab.connection} shell={tab.shell} appearance={appearance} />
-                      ) : (
-                        <FileEditor
-                          tab={tab}
-                          appearance={appearance}
-                          onDirtyChange={(dirty) => updateEditorTab(paneId, tab.id, (current) => current.dirty === dirty ? current : { ...current, dirty })}
-                          onSaved={(document) => updateEditorTab(paneId, tab.id, (current) => ({
-                            ...current,
-                            ...document,
-                            connection: document.origin === "remote" ? current.connection : undefined,
-                            dirty: false,
-                          }))}
-                        />
-                      )}
-                    </div>
-                  );
-                })}
-                {pane.tabs.length === 0 && (
-                  <div className="workspace-empty">
-                    <div className="workspace-empty-icon"><SquareTerminal /></div>
-                    <h2>{paneId === "left" ? "Your workspace" : "Right pane"}</h2>
-                    <p>Open a terminal or text file in this pane.</p>
-                    <div>
-                      <button type="button" onClick={() => openTerminal(undefined, paneId)}>New terminal</button>
-                      <button type="button" onClick={() => void openLocalFile(paneId)}>Open file</button>
-                    </div>
+            );
+          });
+          if (pane.tabs.length === 0 && paneVisible && paneId === "left") {
+            surfaces.push(
+              <div {...surfaceProps(true)} key={`empty-${paneId}`}>
+                <div className="network-tab">{renderPage("home")}</div>
+              </div>,
+            );
+          }
+          return surfaces;
+        })}
+
+        {dragging && !split && (
+          <div
+            className={`split-drop-zone ${dropTarget?.paneId === "right" ? "hot" : ""}`}
+            style={{ gridColumn: 1, gridRow: 2 }}
+          >
+            <span>Drop to open on the right</span>
+          </div>
+        )}
+      </div>
+
+      {dragGhost && <div className="tab-drag-ghost" style={{ left: dragGhost.x + 12, top: dragGhost.y + 12 }}>{dragGhost.title}</div>}
+
+      {tabMenu && (() => {
+        const tab = panes[tabMenu.paneId].tabs.find((item) => item.id === tabMenu.tabId);
+        if (!tab) return null;
+        const paneId = tabMenu.paneId;
+        const tabs = panes[paneId].tabs;
+        const index = tabs.findIndex((item) => item.id === tab.id);
+        const loose = (list: WorkspaceTab[]) => list.filter((item) => !item.pinned).map((item) => item.id);
+        const path = tabFilePath(tab);
+        const rel = relativePath(tab);
+        const local = tab.kind === "editor" && tab.origin === "local" && !!tab.path;
+        const run = (action: () => void) => () => { setTabMenu(null); action(); };
+        const item = (label: string, action: () => void, opts: { hint?: string; disabled?: boolean } = {}) => (
+          <button type="button" role="menuitem" disabled={opts.disabled} onClick={run(action)}>
+            <span>{label}</span>{opts.hint && <kbd>{opts.hint}</kbd>}
+          </button>
+        );
+        return (
+          <div className="tab-menu-backdrop" onMouseDown={() => setTabMenu(null)} onContextMenu={(event) => { event.preventDefault(); setTabMenu(null); }}>
+            <div className="tab-menu" role="menu" style={{ left: tabMenu.x, top: tabMenu.y }} onMouseDown={(event) => event.stopPropagation()}>
+              {item("Close", () => closeMany(paneId, [tab.id]), { hint: "Ctrl+W" })}
+              {item("Close Others", () => closeMany(paneId, loose(tabs.filter((other) => other.id !== tab.id))), { disabled: loose(tabs.filter((other) => other.id !== tab.id)).length === 0 })}
+              {item("Close to the Right", () => closeMany(paneId, loose(tabs.slice(index + 1))), { disabled: loose(tabs.slice(index + 1)).length === 0 })}
+              {item("Close Saved", () => closeMany(paneId, loose(tabs.filter((other) => !(other.kind === "editor" && other.dirty)))), { disabled: loose(tabs.filter((other) => !(other.kind === "editor" && other.dirty))).length === 0 })}
+              {item("Close All", () => closeMany(paneId, loose(tabs)), { disabled: loose(tabs).length === 0 })}
+              <div className="menu-sep" role="separator" />
+              {item("Copy Path", () => void copyText(path ?? ""), { disabled: !path })}
+              {item("Copy Relative Path", () => void copyText(rel ?? ""), { disabled: !rel })}
+              <div className="menu-sep" role="separator" />
+              {item("Reveal in File Explorer", () => { if (path) void revealItemInDir(path).catch((reason) => onNotice(`Could not reveal file: ${String(reason)}`)); }, { disabled: !local || !isTauriApp() })}
+              {item("Reveal in Explorer View", () => { if (path) onRevealInExplorer?.(path); }, { disabled: !local })}
+              <div className="menu-sep" role="separator" />
+              {item(tab.pinned ? "Unpin" : "Pin", () => togglePin(paneId, tab.id))}
+              <div className="menu-sep" role="separator" />
+              {item("Split Right", () => moveTab(paneId, tab.id, "right"), { disabled: paneId === "right" })}
+              <div className="tab-menu-sub" onMouseEnter={() => setSubmenuOpen(true)} onMouseLeave={() => setSubmenuOpen(false)}>
+                <button type="button" role="menuitem" aria-haspopup="menu" aria-expanded={submenuOpen} onClick={() => setSubmenuOpen((value) => !value)}>
+                  <span>Split &amp; Move</span><span aria-hidden="true">›</span>
+                </button>
+                {submenuOpen && (
+                  <div className="tab-menu tab-submenu" role="menu">
+                    {item("Move to Left Pane", () => moveTab(paneId, tab.id, "left"), { disabled: paneId === "left" })}
+                    {item("Move to Right Pane", () => moveTab(paneId, tab.id, "right"), { disabled: paneId === "right" })}
                   </div>
                 )}
               </div>
-            </section>
-          );
-        })}
-      </div>
+            </div>
+          </div>
+        );
+      })()}
+
 
       <input
         ref={browserFileRef}
@@ -430,11 +841,11 @@ export const WorkspaceView = forwardRef<
                 <X size={16} />
               </button>
             </header>
-            {hosts.length > 0 ? (
+            {sshHosts.length > 0 ? (
               <form className="form-grid" onSubmit={createRemoteFileTab}>
                 <label>Saved host
                   <select value={remoteHostId} onChange={(event) => setRemoteHostId(event.target.value)} required>
-                    {hosts.map((host) => <option value={host.id} key={host.id}>{host.name} · {host.address}</option>)}
+                    {sshHosts.map((host) => <option value={host.id} key={host.id}>{host.name} · {host.address}</option>)}
                   </select>
                 </label>
                 <label>Remote file path

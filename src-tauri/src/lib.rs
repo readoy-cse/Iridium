@@ -1,8 +1,13 @@
 mod credentials;
 mod dns_lookup;
+mod file_explorer;
+#[cfg(windows)]
+mod hotkey;
 mod net_tools;
 mod port_info;
 mod port_scan;
+mod shells;
+mod telnet;
 mod terminal;
 mod text_files;
 mod wake_on_lan;
@@ -14,6 +19,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            #[cfg(windows)]
+            hotkey::install(app.handle().clone());
+            let _ = app;
+            Ok(())
+        })
         .manage(terminal::TerminalManager::default())
         .manage(net_tools::NetToolState::default())
         .invoke_handler(tauri::generate_handler![
@@ -29,7 +40,9 @@ pub fn run() {
             credentials::save_ssh_password,
             credentials::delete_ssh_password,
             terminal::create_terminal,
+            shells::list_shells,
             terminal::create_ssh_terminal,
+            terminal::create_telnet_terminal,
             terminal::write_terminal,
             terminal::resize_terminal,
             terminal::close_terminal,
@@ -37,6 +50,11 @@ pub fn run() {
             text_files::write_text_file,
             text_files::read_remote_text_file,
             text_files::write_remote_text_file,
+            file_explorer::list_directory,
+            file_explorer::create_entry,
+            file_explorer::rename_entry,
+            file_explorer::delete_entry,
+            file_explorer::path_kind,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

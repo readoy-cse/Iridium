@@ -44,6 +44,22 @@ npm run tauri build
 
 Desktop development and builds require Rust/Cargo. Windows builds also require the Rust MSVC toolchain and Microsoft C++ Build Tools.
 
+### Build the Windows .exe
+
+Install once: Node.js, Rust (MSVC toolchain) and Microsoft C++ Build Tools. Then:
+
+```powershell
+npm install
+npm run tauri build
+```
+
+Output is in `src-tauri/target/release/`:
+
+- `iridium.exe`: the app itself
+- `bundle/nsis/*-setup.exe` and `bundle/msi/*.msi`: installers
+
+The first build takes a few minutes. Use `npm run tauri build -- --no-bundle` to skip the installers.
+
 ### Frontend production build
 
 ```powershell

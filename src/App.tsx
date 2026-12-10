@@ -9,6 +9,7 @@ import {
 } from "react";
 import {
   Activity,
+  Cable,
   Check,
   ChevronDown,
   ChevronsUpDown,
@@ -17,6 +18,7 @@ import {
   Download,
   FileCode,
   FilePlus2,
+  Files,
   Folder,
   Grid2X2,
   House,
@@ -39,6 +41,7 @@ import {
   X,
   Toolbox,
   Zap,
+  TerminalSquare,
   type LucideIcon,
 } from "lucide-react";
 import "./App.css";
@@ -46,10 +49,17 @@ import { WorkspaceView, type WorkspaceViewHandle } from "./WorkspaceView";
 import type { LocalShell } from "./TerminalView";
 import type { WorkspaceHost } from "./workspaceTypes";
 import { invoke } from "@tauri-apps/api/core";
-import NetworkTools from "./NetworkTools";
-import NetworkExtras from "./NetworkExtras";
-import { isExtraTool, NET_GROUPS, NET_TOOLS, type NetTool } from "./netShared";
+import { listen } from "@tauri-apps/api/event";
+import { NET_GROUPS, NET_TOOLS, type NetTool } from "./netShared";
+import { HostDialog, type HostFormValues } from "./HostDialog";
+import { CommandPalette, type PaletteCommand } from "./CommandPalette";
+import { MultiExec } from "./MultiExec";
+import { TerminalSettings, type ShellInfo } from "./TerminalSettings";
+import type { OpenTerminalInfo } from "./WorkspaceView";
+import type { PageId } from "./workspaceTypes";
 import { open as choosePrivateKey } from "@tauri-apps/plugin-dialog";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { FileExplorer } from "./FileExplorer";
 import {
   APPEARANCE_STORAGE_KEY,
   CODE_FONT_OPTIONS,
@@ -75,6 +85,7 @@ type Host = {
   username: string;
   port: number;
   groupId: string;
+  protocol: "ssh" | "telnet";
   authMethod: SshAuthMethod;
   privateKeyPath?: string;
 };
@@ -84,9 +95,8 @@ type HostGroup = {
   name: string;
 };
 
-type View = "home" | "terminal" | "sessions" | "folders" | "sftp" | "find" | "monitor" | "settings" | "network";
-type SidePanelMode = "sessions" | "tools" | "network";
-type RailItem = "home" | "editor" | "network" | "sessions" | "tools";
+type SidePanelMode = "sessions" | "tools" | "network" | "explorer";
+type RailItem = "home" | "editor" | "explorer" | "network" | "sessions" | "tools";
 type ToolAction =
   | "shell-pwsh"
   | "shell-wsl"
@@ -125,21 +135,22 @@ type AppShellStyle = CSSProperties & {
 const STORAGE_HOSTS = "iridium.hosts";
 const STORAGE_GROUPS = "iridium.groups";
 const MIN_SESSION_PANEL_WIDTH = 160;
-const MAX_SESSION_PANEL_WIDTH = 480;
-const DEFAULT_SESSION_PANEL_WIDTH = 228;
-const TOOL_CATEGORIES = ["Workspace", "Connections", "Utilities", "Preferences"] as const;
+const COLLAPSE_BELOW_WIDTH = 110;
+const noop = () => undefined;
+const MAX_SESSION_PANEL_WIDTH = 600;
+const DEFAULT_SESSION_PANEL_WIDTH = 300;
+const TOOL_CATEGORIES = ["Workspace", "Connections", "Utilities"] as const;
 const TOOL_ACTIONS: { id: ToolAction; label: string; icon: string; description: string; category: typeof TOOL_CATEGORIES[number] }[] = [
   { id: "shell-pwsh", label: "PowerShell", icon: "terminal", description: "Open a PowerShell terminal", category: "Workspace" },
   { id: "shell-wsl", label: "WSL", icon: "terminal", description: "Open a WSL terminal", category: "Workspace" },
   { id: "shell-cmd", label: "Command Prompt", icon: "terminal", description: "Open a CMD terminal", category: "Workspace" },
-  { id: "multiexec", label: "MultiExec", icon: "grid", description: "View active sessions", category: "Workspace" },
-  { id: "palette", label: "Palette", icon: "palette", description: "Find and run commands", category: "Workspace" },
+  { id: "multiexec", label: "MultiExec", icon: "grid", description: "Run one command on several terminals", category: "Workspace" },
+  { id: "palette", label: "Palette", icon: "palette", description: "Find and run commands (Win+Space)", category: "Workspace" },
   { id: "new-host", label: "Quick", icon: "quick", description: "Connect to a host", category: "Connections" },
   { id: "new-group", label: "Folder", icon: "folder", description: "Organize saved hosts", category: "Connections" },
   { id: "sftp", label: "SFTP", icon: "sftp", description: "Browse and transfer files", category: "Connections" },
   { id: "find", label: "Find", icon: "search", description: "Search saved hosts", category: "Utilities" },
   { id: "monitor", label: "Monitor", icon: "monitor", description: "View session status", category: "Utilities" },
-  { id: "settings", label: "Settings", icon: "settings", description: "Manage preferences", category: "Preferences" },
 ];
 
 function Icon({ name }: { name: string }) {
@@ -212,8 +223,9 @@ function normalizeHostProfile(value: unknown): Host | null {
     username: typeof value.username === "string" ? value.username : "",
     port: typeof value.port === "number" && Number.isInteger(value.port) && value.port >= 1 && value.port <= 65535
       ? value.port
-      : 22,
+      : value.protocol === "telnet" ? 23 : 22,
     groupId: typeof value.groupId === "string" && value.groupId ? value.groupId : "my-servers",
+    protocol: value.protocol === "telnet" ? "telnet" : "ssh",
     authMethod,
     ...(privateKeyPath ? { privateKeyPath } : {}),
   };
@@ -251,13 +263,19 @@ function Modal({
 }
 
 function MainApp() {
-  const [view, setView] = useState<View>("home");
+  const [activePage, setActivePage] = useState<PageId | null>(null);
+  const [activeNetTool, setActiveNetTool] = useState<NetTool | null>(null);
+  const [collapsing, setCollapsing] = useState(false);
+  const [shells, setShells] = useState<ShellInfo[]>([]);
+  const [settingsTab, setSettingsTab] = useState<"appearance" | "terminal">("appearance");
+  const [multiTerminals, setMultiTerminals] = useState<OpenTerminalInfo[]>([]);
+  const homeOpened = useRef(false);
   const [sessionPanelVisible, setSessionPanelVisible] = useState(() => window.innerWidth > 520);
   const [sidePanelMode, setSidePanelMode] = useState<SidePanelMode>("sessions");
   const [railPick, setRailPick] = useState<RailItem>("home");
   const [workspaceSplit, setWorkspaceSplit] = useState(false);
   const [sessionPanelWidth, setSessionPanelWidth] = useState(() =>
-    window.innerWidth <= 640 ? MIN_SESSION_PANEL_WIDTH : window.innerWidth <= 900 ? 196 : DEFAULT_SESSION_PANEL_WIDTH,
+    window.innerWidth <= 640 ? MIN_SESSION_PANEL_WIDTH : window.innerWidth <= 900 ? 240 : DEFAULT_SESSION_PANEL_WIDTH,
   );
   const [hosts, setHosts] = useState<Host[]>(readStoredHosts);
   const [groups, setGroups] = useState<HostGroup[]>(() =>
@@ -269,15 +287,14 @@ function MainApp() {
   const [selectedGroup, setSelectedGroup] = useState("my-servers");
   const [search, setSearch] = useState("");
   const [quickTarget, setQuickTarget] = useState("");
-  const [modal, setModal] = useState<"host" | "group" | "palette" | "settings" | null>(null);
-  const [authMethod, setAuthMethod] = useState<SshAuthMethod>("agent");
-  const [privateKeyPath, setPrivateKeyPath] = useState("");
-  const [savePassword, setSavePassword] = useState(true);
-  const [hostSaving, setHostSaving] = useState(false);
-  const [hostFormError, setHostFormError] = useState("");
+  const [modal, setModal] = useState<"host" | "group" | "palette" | "settings" | "multiexec" | null>(null);
   const [menu, setMenu] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
-  const [netTool, setNetTool] = useState<NetTool>("scan");
+  const [workspaceFolder, setWorkspaceFolder] = useState<string | null>(() => {
+    try { return localStorage.getItem("iridium.workspaceFolder"); } catch { return null; }
+  });
+  const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
+  const [dropActive, setDropActive] = useState(false);
   const [toolSearch, setToolSearch] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
   const workspaceRef = useRef<WorkspaceViewHandle>(null);
@@ -305,6 +322,27 @@ function MainApp() {
     "--code-font-size": `${appearance.codeFontSize}px`,
     fontFamily: resolveUiFont(appearance),
   };
+
+  // Win+Space is swallowed by Windows before the page sees it; the native hook sends this event instead.
+  useEffect(() => {
+    if (!isTauriApp()) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    void listen("open-palette", () => setModal((current) => (current === "palette" ? null : current === null ? "palette" : current)))
+      .then((fn) => { if (cancelled) fn(); else unlisten = fn; });
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
+
+  useEffect(() => {
+    if (!isTauriApp()) return;
+    invoke<ShellInfo[]>("list_shells").then(setShells).catch(() => setShells([]));
+  }, []);
+
+  useEffect(() => {
+    if (homeOpened.current) return;
+    homeOpened.current = true;
+    workspaceRef.current?.openPage("home");
+  }, []);
 
   useEffect(() => {
     localStorage.setItem(STORAGE_HOSTS, JSON.stringify(hosts));
@@ -347,46 +385,125 @@ function MainApp() {
 
   const openQuickHost = () => {
     setQuickTarget("");
-    setAuthMethod("agent");
-    setPrivateKeyPath("");
-    setSavePassword(true);
-    setHostFormError("");
     setModal("host");
   };
 
   const openShell = (shell?: LocalShell) => {
     workspaceRef.current?.openTerminal(undefined, shell);
-    setView("terminal");
   };
 
   const openLocalTerminal = () => openShell();
 
   const openTextEditor = () => {
     workspaceRef.current?.newTextFile();
-    setView("terminal");
   };
 
   const openWorkspaceFile = () => {
     workspaceRef.current?.openLocalFile();
-    setView("terminal");
   };
 
   const openRemoteWorkspaceFile = () => {
     workspaceRef.current?.openRemoteFile();
-    setView("terminal");
   };
 
   const toggleWorkspaceSplit = () => {
     workspaceRef.current?.toggleSplit();
-    setView("terminal");
   };
 
+  const showExplorer = () => {
+    setRailPick("explorer");
+    setSidePanelMode("explorer");
+    setSessionPanelVisible(true);
+  };
+
+  const setFolder = (path: string | null) => {
+    setWorkspaceFolder(path);
+    try {
+      if (path) localStorage.setItem("iridium.workspaceFolder", path);
+      else localStorage.removeItem("iridium.workspaceFolder");
+    } catch { /* storage unavailable */ }
+    if (path) showExplorer();
+  };
+
+  const openFolderDialog = async () => {
+    if (!("__TAURI_INTERNALS__" in window)) {
+      setNotice("Opening folders is available in the desktop app.");
+      return;
+    }
+    try {
+      const picked = await choosePrivateKey({ directory: true, multiple: false, title: "Open folder" });
+      if (typeof picked === "string") setFolder(picked);
+    } catch (reason) {
+      setNotice(`Could not open folder: ${reason instanceof Error ? reason.message : String(reason)}`);
+    }
+  };
+
+  const openDroppedPaths = async (paths: string[]) => {
+    let folderOpened = false;
+    for (const path of paths) {
+      const kind = await invoke<string>("path_kind", { path });
+      if (kind === "dir" && !folderOpened) {
+        setFolder(path);
+        folderOpened = true;
+      } else if (kind === "file") {
+        workspaceRef.current?.openFilePath(path);
+      }
+    }
+  };
+  const openDroppedPathsRef = useRef(openDroppedPaths);
+  openDroppedPathsRef.current = openDroppedPaths;
+
+  useEffect(() => {
+    if (!("__TAURI_INTERNALS__" in window)) return;
+    let unlisten: (() => void) | undefined;
+    let cancelled = false;
+    getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === "enter" || payload.type === "over") setDropActive(true);
+      else if (payload.type === "leave") setDropActive(false);
+      else if (payload.type === "drop") {
+        setDropActive(false);
+        void openDroppedPathsRef.current(payload.paths).catch((reason) => setNotice(String(reason)));
+      }
+    }).then((fn) => { if (cancelled) fn(); else unlisten = fn; });
+    return () => { cancelled = true; unlisten?.(); };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      if ((event.metaKey && event.code === "Space") || ((event.ctrlKey || event.metaKey) && event.shiftKey && key === "p")) {
+        event.preventDefault();
+        setModal((current) => (current === "palette" ? null : current === null ? "palette" : current));
+      } else if ((event.ctrlKey || event.metaKey) && event.shiftKey && key === "e") {
+        event.preventDefault();
+        if (sessionPanelVisible && sidePanelMode === "explorer") setSessionPanelVisible(false);
+        else showExplorer();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   const openNetworkTool = (tool: NetTool) => {
-    setNetTool(tool);
-    setView("network");
+    workspaceRef.current?.openNetworkTool(tool);
     setRailPick("network");
     setSidePanelMode("network");
     setSessionPanelVisible(true);
+  };
+
+  const openSettings = () => {
+    setSettingsTab("appearance");
+    setModal("settings");
+  };
+
+  const updateAppearance = (update: Partial<AppearanceSettings>) => setAppearance((current) => ({ ...current, ...update }));
+
+  const openPage = (page: PageId) => workspaceRef.current?.openPage(page);
+
+  const openMultiExec = () => {
+    setMultiTerminals(workspaceRef.current?.listTerminals() ?? []);
+    setModal("multiexec");
   };
 
   const handleToolAction = (action: ToolAction) => {
@@ -407,22 +524,22 @@ function MainApp() {
         openQuickHost();
         break;
       case "sftp":
-        setView("sftp");
+        openPage("sftp");
         break;
       case "multiexec":
-        setView("sessions");
+        openMultiExec();
         break;
       case "find":
-        setView("find");
+        openPage("find");
         break;
       case "palette":
         setModal("palette");
         break;
       case "monitor":
-        setView("monitor");
+        openPage("monitor");
         break;
       case "settings":
-        setModal("settings");
+        openSettings();
         break;
     }
   };
@@ -434,83 +551,35 @@ function MainApp() {
       username: host.username,
       port: host.port,
       label: host.name,
+      protocol: host.protocol,
       authMethod: host.authMethod,
       privateKeyPath: host.privateKeyPath,
     });
-    setView("terminal");
   };
 
-  const browsePrivateKey = async () => {
-    if (!isTauriApp()) {
-      setHostFormError("Private key selection is available in the desktop app.");
-      return;
-    }
-    try {
-      const path = await choosePrivateKey({ multiple: false, title: "Select SSH private key" });
-      if (typeof path === "string") {
-        setPrivateKeyPath(path);
-        setHostFormError("");
-      }
-    } catch (error) {
-      setHostFormError(`Could not select private key: ${error instanceof Error ? error.message : String(error)}`);
-    }
-  };
-
-  const createHost = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const formElement = event.currentTarget;
-    const form = new FormData(formElement);
-    const address = String(form.get("address") || "").trim();
-    if (!address) {
-      setHostFormError("Enter a host name or IP address.");
-      return;
-    }
-    const port = Number(form.get("port") || 22);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      setHostFormError("Port must be between 1 and 65535.");
-      return;
-    }
-    if (authMethod === "privateKey" && !privateKeyPath) {
-      setHostFormError("Choose a private key file for this connection.");
-      return;
-    }
-    const password = String(form.get("sshPassword") || "");
-    if (authMethod === "password" && savePassword && !password) {
-      setHostFormError("Enter a password or turn off secure password saving.");
-      return;
-    }
-    if (authMethod === "password" && savePassword && !isTauriApp()) {
-      setHostFormError("Secure password storage is available in the desktop app.");
-      return;
-    }
+  const saveHost = async (values: HostFormValues): Promise<string | null> => {
     const host: Host = {
       id: crypto.randomUUID(),
-      name: String(form.get("name") || "").trim() || address,
-      address,
-      username: String(form.get("username") || "").trim(),
-      port,
-      groupId: String(form.get("group") || selectedGroup),
-      authMethod,
-      ...(authMethod === "privateKey" ? { privateKeyPath } : {}),
+      name: values.name,
+      address: values.address,
+      username: values.username,
+      port: values.port,
+      groupId: values.groupId,
+      protocol: values.protocol,
+      authMethod: values.authMethod,
+      ...(values.authMethod === "privateKey" && values.privateKeyPath ? { privateKeyPath: values.privateKeyPath } : {}),
     };
-    const submitter = (event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement | null;
-    const connectAfterSave = submitter?.value === "connect";
-    setHostSaving(true);
-    setHostFormError("");
     try {
-      if (authMethod === "password" && savePassword && isTauriApp()) {
-        await invoke("save_ssh_password", { hostId: host.id, password });
+      if (host.protocol === "ssh" && host.authMethod === "password" && values.savePassword && isTauriApp()) {
+        await invoke("save_ssh_password", { hostId: host.id, password: values.password });
       }
       setHosts((current) => [...current, host]);
-      setQuickTarget(address);
       setModal(null);
-      setNotice(connectAfterSave ? "Host saved; starting SSH..." : "Host saved");
-      if (connectAfterSave) connectToHost(host);
-      formElement.reset();
+      setNotice(values.connect ? `Host saved; starting ${host.protocol === "telnet" ? "Telnet" : "SSH"}...` : "Host saved");
+      if (values.connect) connectToHost(host);
+      return null;
     } catch (error) {
-      setHostFormError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setHostSaving(false);
+      return error instanceof Error ? error.message : String(error);
     }
   };
 
@@ -576,11 +645,10 @@ function MainApp() {
   };
 
   const railPickIsShowing =
-    railPick === "home" ? view === "home"
-      : railPick === "editor" ? view === "terminal"
-        : railPick === "network" ? view === "network"
+    railPick === "home" ? activePage === "home"
+      : railPick === "editor" ? false
         : sessionPanelVisible && sidePanelMode === railPick;
-  const activeRail: RailItem | null = railPickIsShowing ? railPick : view === "home" ? "home" : view === "network" ? "network" : null;
+  const activeRail: RailItem | null = railPickIsShowing ? railPick : activePage === "home" ? "home" : activeNetTool ? "network" : null;
 
   const showMenu = (name: string) => setMenu((current) => current === name ? null : name);
   const toggleSessionPanel = () => setSessionPanelVisible((visible) => !visible);
@@ -611,13 +679,20 @@ function MainApp() {
   const moveSessionPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
     const drag = sessionPanelDrag.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    setSessionPanelWidth(Math.max(
-      MIN_SESSION_PANEL_WIDTH,
-      Math.min(MAX_SESSION_PANEL_WIDTH, drag.startWidth + event.clientX - drag.startX),
-    ));
+    const wanted = drag.startWidth + event.clientX - drag.startX;
+    if (wanted < COLLAPSE_BELOW_WIDTH) {
+      // Dragging the divider all the way in hides the panel, like VS Code.
+      sessionPanelDrag.current = null;
+      setCollapsing(false);
+      setSessionPanelVisible(false);
+      return;
+    }
+    setCollapsing(wanted < MIN_SESSION_PANEL_WIDTH);
+    setSessionPanelWidth(Math.max(MIN_SESSION_PANEL_WIDTH, Math.min(MAX_SESSION_PANEL_WIDTH, wanted)));
   };
 
   const stopSessionPanelResize = (event: ReactPointerEvent<HTMLDivElement>) => {
+    setCollapsing(false);
     if (sessionPanelDrag.current?.pointerId !== event.pointerId) return;
     sessionPanelDrag.current = null;
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
@@ -645,8 +720,37 @@ function MainApp() {
   const menuItem = (label: string, action: () => void) => (
     <button type="button" role="menuitem" onClick={() => { setMenu(null); action(); }}>{label}</button>
   );
-  const renderView = () => {
-    if (view === "sftp") {
+  const paletteCommands: PaletteCommand[] = [
+    { id: "term", group: "Terminal", label: "New local terminal", icon: SquareTerminal, keywords: "shell", run: openLocalTerminal },
+    { id: "pwsh", group: "Terminal", label: "New PowerShell terminal", icon: SquareTerminal, run: () => openShell("pwsh") },
+    { id: "wsl", group: "Terminal", label: "New WSL terminal", icon: SquareTerminal, run: () => openShell("wsl") },
+    { id: "cmd", group: "Terminal", label: "New Command Prompt terminal", icon: SquareTerminal, run: () => openShell("cmd") },
+    { id: "multiexec", group: "Terminal", label: "MultiExec: run a command on several terminals", icon: TerminalSquare, keywords: "broadcast many sessions", run: openMultiExec },
+    { id: "host", group: "Connections", label: "New host (SSH or Telnet)", icon: Plus, keywords: "connection server", run: openQuickHost },
+    { id: "group", group: "Connections", label: "New group", icon: Folder, keywords: "folder", run: () => setModal("group") },
+    ...hosts.map((host): PaletteCommand => ({
+      id: `host-${host.id}`,
+      group: "Saved hosts",
+      label: `Connect to ${host.name}`,
+      icon: host.protocol === "telnet" ? Cable : Server,
+      keywords: `${host.address} ${host.username} ${host.protocol}`,
+      hint: host.protocol === "telnet" ? "Telnet" : "SSH",
+      run: () => connectToHost(host),
+    })),
+    { id: "file-new", group: "Files", label: "New text file", icon: FilePlus2, run: openTextEditor },
+    { id: "file-open", group: "Files", label: "Open file…", icon: FileCode, run: openWorkspaceFile },
+    { id: "file-folder", group: "Files", label: "Open folder…", icon: Folder, run: () => void openFolderDialog() },
+    { id: "file-remote", group: "Files", label: "Open remote text file…", icon: Server, run: openRemoteWorkspaceFile },
+    { id: "explorer", group: "Files", label: "Show Explorer", icon: Files, hint: "Ctrl+Shift+E", run: showExplorer },
+    { id: "split", group: "View", label: "Toggle split pane", icon: Columns2, hint: "Ctrl+\\", run: toggleWorkspaceSplit },
+    { id: "home", group: "View", label: "Go to Home", icon: House, run: () => openPage("home") },
+    { id: "panel", group: "View", label: sessionPanelVisible ? "Hide side panel" : "Show side panel", icon: PanelLeftClose, run: toggleSessionPanel },
+    { id: "appearance", group: "View", label: "Settings: themes, fonts and terminal", icon: Palette, run: openSettings },
+    ...NET_TOOLS.map((tool): PaletteCommand => ({ id: `net-${tool.id}`, group: "Network tools", label: tool.label, icon: tool.icon, keywords: tool.short, run: () => openNetworkTool(tool.id) })),
+  ];
+
+  const renderPage = (page: PageId): ReactNode => {
+    if (page === "sftp") {
       return (
         <div className="feature-page">
           <h1>SFTP</h1>
@@ -659,42 +763,32 @@ function MainApp() {
       );
     }
 
-    if (view === "monitor") {
+    if (page === "monitor") {
       return <div className="feature-page"><h1>Monitor</h1><div className="metric-card"><span>Active sessions</span><strong>{hosts.length ? 1 : 0}</strong></div></div>;
     }
 
-    if (view === "network") {
-      return isExtraTool(netTool)
-        ? <NetworkExtras tool={netTool} />
-        : <NetworkTools tool={netTool} hosts={hosts.map((host) => ({ name: host.name, address: host.address }))} />;
-    }
-
-    if (view === "find") {
+    if (page === "find") {
       return <div className="feature-page"><h1>Find</h1><input className="wide-input" value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Search hosts and sessions..." /></div>;
     }
 
-    if (view === "folders") {
+    if (page === "folders") {
       return <div className="feature-page"><h1>Folders</h1><button className="primary" type="button" onClick={() => setModal("group")}>New group</button></div>;
     }
 
-    if (view === "sessions") {
+    if (page === "sessions") {
       return <div className="feature-page"><h1>Sessions</h1><button className="primary" type="button" onClick={openLocalTerminal}>New local terminal</button></div>;
-    }
-
-    if (view === "settings") {
-      return <div className="feature-page"><h1>Settings</h1><label className="setting-row"><span>Terminal font</span><input defaultValue="Cascadia Mono" /></label><label className="setting-row"><span>Default port</span><input type="number" defaultValue="22" /></label></div>;
     }
 
     const authLabel = (method: SshAuthMethod) =>
       method === "password" ? "Password" : method === "privateKey" ? "Key file" : "SSH agent / default key";
     const hostRow = (host: Host) => (
       <div className="home-host" key={host.id}>
-        <span className="home-host-icon"><Server size={16} /></span>
+        <span className="home-host-icon">{host.protocol === "telnet" ? <Cable size={16} /> : <Server size={16} />}</span>
         <div className="home-host-main">
           <strong>{host.name}</strong>
           <span>{host.username ? `${host.username}@` : ""}{host.address}:{host.port}</span>
         </div>
-        <span className="home-host-auth">{authLabel(host.authMethod)}</span>
+        <span className="home-host-auth">{host.protocol === "telnet" ? "Telnet" : authLabel(host.authMethod)}</span>
         <button type="button" className="home-host-connect" onClick={() => connectToHost(host)}>
           <SquareTerminal size={13} />Connect
         </button>
@@ -802,16 +896,19 @@ function MainApp() {
             {sessionPanelVisible ? <PanelLeftClose size={17} strokeWidth={1.8} /> : <PanelLeftOpen size={17} strokeWidth={1.8} />}
           </span>
         </button>
-        <button className={activeRail === "home" ? "active" : ""} type="button" title="Home" aria-label="Home" aria-pressed={activeRail === "home"} onClick={() => { setRailPick("home"); setView("home"); }}><Icon name="home" /></button>
+        <button className={activeRail === "home" ? "active" : ""} type="button" title="Home" aria-label="Home" aria-pressed={activeRail === "home"} onClick={() => { setRailPick("home"); openPage("home"); }}><Icon name="home" /></button>
         <button
-          className={activeRail === "editor" ? "active" : ""}
+          className={activeRail === "explorer" ? "active" : ""}
           type="button"
-          title="Text Editor"
-          aria-label="Open text editor"
-          aria-pressed={activeRail === "editor"}
-          onClick={() => { setRailPick("editor"); openTextEditor(); }}
+          title="Explorer (Ctrl+Shift+E)"
+          aria-label="Open Explorer"
+          aria-pressed={activeRail === "explorer"}
+          onClick={() => {
+            if (sessionPanelVisible && sidePanelMode === "explorer") { setSessionPanelVisible(false); setRailPick("explorer"); }
+            else showExplorer();
+          }}
         >
-          <Icon name="file" />
+          <Files size={17} strokeWidth={1.8} />
         </button>
         <button
           className={activeRail === "network" ? "active" : ""}
@@ -821,8 +918,7 @@ function MainApp() {
           aria-pressed={activeRail === "network"}
           onClick={() => {
             setRailPick("network");
-            setView("network");
-            if (sessionPanelVisible && sidePanelMode === "network" && view === "network") {
+            if (sessionPanelVisible && sidePanelMode === "network") {
               setSessionPanelVisible(false);
             } else {
               setSidePanelMode("network");
@@ -852,15 +948,30 @@ function MainApp() {
         >
           <Icon name="tools" />
         </button>
+        <button className="rail-bottom" type="button" title="Settings" aria-label="Settings" onClick={openSettings}>
+          <Icon name="settings" />
+        </button>
       </aside>
 
       {sessionPanelVisible && (
         <>
           <aside
-            className={sidePanelMode === "sessions" ? "session-panel" : "session-panel tools-panel"}
-            aria-label={sidePanelMode === "tools" ? "Tools panel" : sidePanelMode === "network" ? "Network Tools panel" : "Session browser"}
+            className={`${sidePanelMode === "sessions" ? "session-panel" : "session-panel tools-panel"}${collapsing ? " collapsing" : ""}`}
+            aria-label={sidePanelMode === "explorer" ? "Explorer" : sidePanelMode === "tools" ? "Tools panel" : sidePanelMode === "network" ? "Network Tools panel" : "Session browser"}
           >
-            {sidePanelMode === "network" ? (
+            {sidePanelMode === "explorer" ? (
+              <FileExplorer
+                root={workspaceFolder}
+                activePath={activeFilePath}
+                onOpenFolder={() => void openFolderDialog()}
+                onCloseFolder={() => setFolder(null)}
+                onOpenFile={(path) => { workspaceRef.current?.openFilePath(path); }}
+                onRenamed={(from, to) => workspaceRef.current?.renamePath(from, to)}
+                onDeleted={(path) => workspaceRef.current?.deletePath(path)}
+                onNotice={setNotice}
+                onClose={() => setSessionPanelVisible(false)}
+              />
+            ) : sidePanelMode === "network" ? (
               <div className="tools-panel-content network-panel-content">
                 <header className="tools-panel-header">
                   <div>
@@ -878,7 +989,7 @@ function MainApp() {
                       <h3>{group}</h3>
                       {NET_TOOLS.filter((item) => item.group === group).map((item) => {
                         const Glyph = item.icon;
-                        const selected = view === "network" && netTool === item.id;
+                        const selected = activeNetTool === item.id;
                         return (
                           <button
                             className={`tools-panel-action${selected ? " active" : ""}`}
@@ -936,16 +1047,16 @@ function MainApp() {
                 <div className="panel-search"><Icon name="search" /><input value={search} onChange={(event) => setSearch(event.target.value)} placeholder="Filter sessions..." /></div>
                 <div className="session-heading">
                   <strong>SAVED HOSTS</strong>
-                  <button className="session-new-host" type="button" title="Add a new host" onClick={openQuickHost}>
-                    <Icon name="add" /><span>New host</span>
+                  <button className="session-new-host" type="button" title="New host" aria-label="New host" onClick={openQuickHost}>
+                    <Icon name="add" />
                   </button>
                 </div>
                 <div className="session-folder">
-                  <button type="button" onClick={() => setView("home")}><Icon name="chevron" /><Icon name="folder" /><strong>My Servers</strong></button>
+                  <button type="button" onClick={() => openPage("home")}><Icon name="chevron" /><Icon name="folder" /><strong>My Servers</strong></button>
                 </div>
                 {filteredHosts.map((host) => (
                   <button className="saved-host" type="button" key={host.id} onClick={() => connectToHost(host)}>
-                    <Icon name="terminal" /><span>{host.name}</span>
+                    {host.protocol === "telnet" ? <span className="icon" aria-hidden="true"><Cable size={14} /></span> : <Icon name="terminal" />}<span>{host.name}</span>
                   </button>
                 ))}
               </>
@@ -974,14 +1085,27 @@ function MainApp() {
       <section className="workspace">
         <nav className="top-menu" aria-label="Application menu">
           <div className="top-menu-start">
-            {["Terminal", "View", "Help"].map((label) => (
+            {["File", "Terminal", "View", "Help"].map((label) => (
               <div className="menu-wrap" key={label}>
                 <button type="button" onClick={() => showMenu(label)}>{label}</button>
                 {menu === label && (
                   <div className="dropdown" role="menu">
-                    {label === "Terminal" && menuItem("New local terminal", openLocalTerminal)}
+                    {label === "File" && <>
+                      {menuItem("New text file", openTextEditor)}
+                      {menuItem("Open file…", openWorkspaceFile)}
+                      {menuItem("Open folder…", () => void openFolderDialog())}
+                      {workspaceFolder && menuItem("Close folder", () => setFolder(null))}
+                    </>}
+                    {label === "Terminal" && <>
+                      {menuItem("New local terminal", openLocalTerminal)}
+                      {shells.map((shell) => menuItem(shell.name, () => openShell(shell.path)))}
+                      <div className="menu-sep" role="separator" />
+                      {menuItem("New host (SSH / Telnet)…", openQuickHost)}
+                      {hosts.slice(0, 8).map((host) => menuItem(`Connect to ${host.name}`, () => connectToHost(host)))}
+                    </>}
                     {label === "View" && <>
-                      {menuItem("Home", () => setView("home"))}
+                      {menuItem("Home", () => openPage("home"))}
+                      {menuItem("Explorer", showExplorer)}
                       {menuItem(sessionPanelVisible ? "Hide side panel" : "Show side panel", toggleSessionPanel)}
                     </>}
                     {label === "Help" && menuItem("About Iridium", () => setNotice("Iridium 0.1.0"))}
@@ -1025,7 +1149,7 @@ function MainApp() {
           </div>
         </nav>
 
-        <div className={view === "terminal" ? "workspace-tabbed-root" : "workspace-tabbed-root workspace-tabbed-root-hidden"}>
+        <div className="workspace-tabbed-root">
           <WorkspaceView
             ref={workspaceRef}
             appearance={appearance}
@@ -1035,98 +1159,39 @@ function MainApp() {
               address: host.address,
               username: host.username,
               port: host.port,
+              protocol: host.protocol,
               authMethod: host.authMethod,
               privateKeyPath: host.privateKeyPath,
             }))}
-            visible={view === "terminal"}
+            visible
             onSplitChange={setWorkspaceSplit}
             onAddHost={openQuickHost}
-            onActivate={() => setView("terminal")}
+            onActivate={noop}
+            onActiveNetToolChange={setActiveNetTool}
+            onActivePageChange={setActivePage}
+            renderPage={renderPage}
+            workspaceFolder={workspaceFolder}
+            onRevealInExplorer={showExplorer}
             onNotice={setNotice}
+            onActiveFileChange={setActiveFilePath}
           />
         </div>
-        {view !== "terminal" && renderView()}
       </section>
 
+      {dropActive && (
+        <div className="drop-overlay" aria-hidden="true">
+          <div><Folder size={28} /><strong>Drop a folder or file to open it</strong></div>
+        </div>
+      )}
+
       {modal === "host" && (
-        <Modal title="New SSH connection" className="connection-modal" onClose={() => !hostSaving && setModal(null)}>
-          <form className="form-grid connection-form" onSubmit={(event) => void createHost(event)}>
-            <div className="connection-intro">
-              <span>CONNECTION PROFILE</span>
-              <p>Save a host and choose how Iridium should authenticate.</p>
-            </div>
-            <section className="connection-form-section" aria-label="Connection details">
-              <h3>Connection</h3>
-              <label>Host name<input name="name" defaultValue={quickTarget} placeholder="Production server" /></label>
-              <label>Host or IP address<input name="address" defaultValue={quickTarget} placeholder="server.example.com" required /></label>
-              <div className="form-row connection-details-row">
-                <label>Username<input name="username" placeholder="root" autoComplete="off" /></label>
-                <label>Port<input name="port" type="number" min="1" max="65535" defaultValue="22" required /></label>
-              </div>
-              <label>Group<select name="group" defaultValue={selectedGroup}>{groups.map((group) => <option value={group.id} key={group.id}>{group.name}</option>)}</select></label>
-            </section>
-            <section className="connection-form-section" aria-label="Authentication settings">
-              <h3>Authentication</h3>
-              <label>Method
-                <select
-                  name="authMethod"
-                  value={authMethod}
-                  onChange={(event) => {
-                    setAuthMethod(event.target.value as SshAuthMethod);
-                    setHostFormError("");
-                  }}
-                >
-                  <option value="agent">SSH agent / default key</option>
-                  <option value="password">Password</option>
-                  <option value="privateKey">Private key file</option>
-                </select>
-              </label>
-              {authMethod === "privateKey" && (
-                <div className="private-key-control">
-                  <label>Private key file<input value={privateKeyPath} readOnly placeholder="Choose a key file..." /></label>
-                  <button type="button" onClick={() => void browsePrivateKey()}>Browse</button>
-                  <small>Key passphrases are entered in the terminal or handled by ssh-agent.</small>
-                </div>
-              )}
-              {authMethod === "password" && (
-                <>
-                  <label>Password
-                    <input
-                      name="sshPassword"
-                      type="password"
-                      autoComplete="off"
-                      placeholder="Enter SSH password"
-                      required={savePassword}
-                      disabled={!savePassword}
-                    />
-                  </label>
-                  <label className="remember-password">
-                    <input
-                      name="savePassword"
-                      type="checkbox"
-                      checked={savePassword}
-                      onChange={(event) => setSavePassword(event.target.checked)}
-                    />
-                    <span>Remember in the system credential store</span>
-                  </label>
-                  <small className="connection-help">
-                    {savePassword
-                      ? "Saved only in the system credential store, never in profiles or exports."
-                      : "Iridium will prompt in the terminal each time; the password will not be saved."}
-                  </small>
-                </>
-              )}
-            </section>
-            {hostFormError && <p className="connection-form-error" role="alert">{hostFormError}</p>}
-            <div className="modal-actions">
-              <button type="button" disabled={hostSaving} onClick={() => setModal(null)}>Cancel</button>
-              <button type="submit" value="save" disabled={hostSaving}>Save host</button>
-              <button className="primary" type="submit" value="connect" disabled={hostSaving}>
-                {hostSaving ? "Saving..." : "Save & Connect"}
-              </button>
-            </div>
-          </form>
-        </Modal>
+        <HostDialog
+          groups={groups}
+          defaultGroup={selectedGroup}
+          initialTarget={quickTarget}
+          onCancel={() => setModal(null)}
+          onSubmit={saveHost}
+        />
       )}
       {modal === "group" && (
         <Modal title="New group" onClose={() => setModal(null)}>
@@ -1136,14 +1201,23 @@ function MainApp() {
           </form>
         </Modal>
       )}
-      {modal === "palette" && (
-        <Modal title="Command palette" onClose={() => setModal(null)}>
-          <input className="wide-input" autoFocus placeholder="Type a command..." />
-          <div className="palette-list"><button type="button" onClick={() => { setModal(null); openLocalTerminal(); }}>New local terminal</button><button type="button" onClick={() => { setModal(null); setView("sftp"); }}>Open SFTP</button><button type="button" onClick={() => { setModal(null); setModal("host"); }}>New host</button></div>
-        </Modal>
+      {modal === "palette" && <CommandPalette commands={paletteCommands} onClose={() => setModal(null)} />}
+      {modal === "multiexec" && (
+        <MultiExec
+          terminals={multiTerminals}
+          onSend={(ids, text) => workspaceRef.current?.sendToTerminals(ids, text) ?? Promise.resolve(0)}
+          onClose={() => setModal(null)}
+        />
       )}
       {modal === "settings" && (
-        <Modal title="Appearance" className="appearance-modal" onClose={() => setModal(null)}>
+        <Modal title="Settings" className="appearance-modal" onClose={() => setModal(null)}>
+          <div className="settings-tabs" role="tablist">
+            <button type="button" role="tab" aria-selected={settingsTab === "appearance"} className={settingsTab === "appearance" ? "active" : ""} onClick={() => setSettingsTab("appearance")}>Appearance</button>
+            <button type="button" role="tab" aria-selected={settingsTab === "terminal"} className={settingsTab === "terminal" ? "active" : ""} onClick={() => setSettingsTab("terminal")}>Terminal</button>
+          </div>
+          {settingsTab === "terminal" ? (
+            <TerminalSettings appearance={appearance} shells={shells} onChange={updateAppearance} />
+          ) : (
           <div className="appearance-content">
             <header className="appearance-intro">
               <span className="appearance-intro-icon"><Palette size={19} /></span>
@@ -1289,6 +1363,7 @@ function MainApp() {
               <button className="primary" type="button" onClick={() => setModal(null)}>Done</button>
             </footer>
           </div>
+          )}
         </Modal>
       )}
       {notice && <div className="toast" role="status">{notice}</div>}

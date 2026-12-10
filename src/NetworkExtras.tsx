@@ -2,7 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { Check, CircleAlert, Copy, History, LoaderCircle, Search } from "lucide-react";
 import { type FormEvent, type ReactNode, useMemo, useState } from "react";
 
-import { Banner, fmtMs, NET_TOOLS, type NetTool, Stats, ToolHeader, useRequest } from "./netShared";
+import { Banner, ChipRow, fmtMs, NET_TOOLS, type NetTool, Stats, ToolHeader, useRequest } from "./netShared";
 
 /* ------------------------------------------------------------------ shared UI */
 
@@ -55,14 +55,13 @@ function ResultsBar({ text, children }: { text: string; children?: ReactNode }) 
 
 function Chips({ label, items, selected, onPick }: { label: string; items: { value: string; label: string }[]; selected: (value: string) => boolean; onPick: (value: string) => void }) {
   return (
-    <div className="net-chips" role="group" aria-label={label}>
-      <span>{label}</span>
+    <ChipRow label={label}>
       {items.map((item) => (
         <button key={item.value} type="button" className={selected(item.value) ? "active" : ""} aria-pressed={selected(item.value)} onClick={() => onPick(item.value)}>
           {item.label}
         </button>
       ))}
-    </div>
+    </ChipRow>
   );
 }
 
@@ -92,14 +91,13 @@ function useRecent(key: string, max = 6) {
 function RecentChips({ items, current, onPick }: { items: string[]; current: string; onPick: (value: string) => void }) {
   if (items.length === 0) return null;
   return (
-    <div className="net-chips" role="group" aria-label="Recent">
-      <span>Recent</span>
+    <ChipRow label="Recent">
       {items.map((item) => (
         <button key={item} type="button" className={current.trim().toLowerCase() === item.toLowerCase() ? "active" : ""} title={item} onClick={() => onPick(item)}>
           <History size={12} />{item}
         </button>
       ))}
-    </div>
+    </ChipRow>
   );
 }
 
@@ -160,22 +158,20 @@ function DnsTool() {
           </label>
           <RunButton busy={busy} label="Lookup" />
         </div>
-        <div className="net-chips" role="group" aria-label="Record types">
-          <span>Records</span>
+        <ChipRow label="Records">
           <button type="button" className={types.length === 0 ? "active" : ""} aria-pressed={types.length === 0} disabled={isIp} onClick={() => setTypes([])}>All common</button>
           {DNS_TYPES.map((type) => (
             <button key={type} type="button" className={types.includes(type) ? "active" : ""} aria-pressed={types.includes(type)} disabled={isIp} onClick={() => toggle(type)}>{type}</button>
           ))}
-        </div>
-        <div className="net-chips" role="group" aria-label="Resolver">
-          <span>Resolver</span>
+        </ChipRow>
+        <ChipRow label="Resolver">
           {DNS_RESOLVERS.map((item) => (
             <button key={item.value} type="button" className={resolver === item.value ? "active" : ""} aria-pressed={resolver === item.value} onClick={() => setResolver(item.value)}>{item.label}</button>
           ))}
           {resolver === "custom" && (
             <input className="net-inline-input" value={custom} onChange={(event) => setCustom(event.target.value)} placeholder="IP, e.g. 192.168.1.1" aria-label="Custom resolver IP address" spellCheck={false} required />
           )}
-        </div>
+        </ChipRow>
         <RecentChips items={recent.items} current={query} onPick={setQuery} />
       </form>
 
@@ -336,14 +332,13 @@ function HttpTool() {
           </label>
           <RunButton busy={busy} label="Check" />
         </div>
-        <div className="net-chips" role="group" aria-label="Request options">
-          <span>Method</span>
+        <ChipRow label="Method">
           {["GET", "HEAD"].map((item) => (
             <button key={item} type="button" className={method === item ? "active" : ""} aria-pressed={method === item} onClick={() => setMethod(item)}>{item}</button>
           ))}
           <label className="net-check"><input type="checkbox" checked={follow} onChange={(event) => setFollow(event.target.checked)} />Follow redirects</label>
           <label className="net-check"><input type="checkbox" checked={insecure} onChange={(event) => setInsecure(event.target.checked)} />Ignore TLS errors</label>
-        </div>
+        </ChipRow>
         <RecentChips items={recent.items} current={url} onPick={setUrl} />
       </form>
 
@@ -667,11 +662,10 @@ function SubnetTool() {
 
           <div className="net-block">
             <h3>Split into smaller subnets</h3>
-            <div className="net-chips" role="group" aria-label="Split prefix">
-              <span>New prefix</span>
+            <ChipRow label="New prefix">
               <input className="net-inline-input narrow" type="number" min={subnet.prefix + 1} max="32" value={splitTo} onChange={(event) => setSplitTo(event.target.value)} placeholder={`/${Math.min(32, subnet.prefix + 2)}`} aria-label="New prefix length" />
               {splitValid && <small className="net-soft">{splitCount.toLocaleString()} subnets of {(2 ** (32 - splitPrefix)).toLocaleString()} addresses{splitCount > 64 ? " (first 64 shown)" : ""}</small>}
-            </div>
+            </ChipRow>
             {splits.length > 0 && (
               <div className="net-table split" role="table" aria-label="Subnets">
                 <div className="net-row head" role="row"><span role="columnheader">Subnet</span><span role="columnheader">Host range</span><span role="columnheader">Broadcast</span></div>

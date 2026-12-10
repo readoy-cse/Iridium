@@ -2,7 +2,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { Check, CircleAlert, Copy, History, LoaderCircle, Monitor, Search, Server, ShieldCheck, Square } from "lucide-react";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 
-import { Banner, errorText, fmtMs, isTauriApp, latencyClass, NET_TOOLS, type NetTool, Stats } from "./netShared";
+import { Banner, ChipRow, errorText, fmtMs, isTauriApp, latencyClass, NET_TOOLS, type NetTool, Stats } from "./netShared";
 
 type OpenPort = {
   port: number;
@@ -452,8 +452,7 @@ export default function NetworkTools({ tool, hosts }: { tool: NetTool; hosts: Qu
           )}
         </div>
 
-        <div className="net-chips" role="group" aria-label="Quick targets">
-          <span>Targets</span>
+        <ChipRow label="Targets">
           {quickTargets.map((item) => {
             const Glyph = item.kind === "local" ? Monitor : item.kind === "host" ? Server : History;
             const selected = trimmedTarget === item.value.toLowerCase();
@@ -463,11 +462,10 @@ export default function NetworkTools({ tool, hosts }: { tool: NetTool; hosts: Qu
               </button>
             );
           })}
-        </div>
+        </ChipRow>
 
         {tool === "scan" && (
-          <div className="net-chips" role="group" aria-label="Quick port ranges">
-            <span>Ports</span>
+          <ChipRow label="Ports">
             {PORT_RANGE_PRESETS.map((preset) => {
               const selected = startPort === String(preset.start) && endPort === String(preset.end);
               return (
@@ -476,7 +474,7 @@ export default function NetworkTools({ tool, hosts }: { tool: NetTool; hosts: Qu
                 </button>
               );
             })}
-          </div>
+          </ChipRow>
         )}
 
       </form>

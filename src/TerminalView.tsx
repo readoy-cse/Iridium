@@ -26,21 +26,44 @@ export interface TerminalConnection {
   username: string;
   port: number;
   label: string;
+  protocol?: "ssh" | "telnet";
   authMethod: "agent" | "password" | "privateKey";
   privateKeyPath?: string;
 }
 
-export type LocalShell = "pwsh" | "cmd" | "wsl";
+/** "pwsh" | "cmd" | "wsl", or the path of any installed shell. */
+export type LocalShell = string;
+
+function splitArgs(text: string): string[] {
+  return (text.match(/"[^"]*"|\S+/g) ?? []).map((part) => part.replace(/^"|"$/g, ""));
+}
+
+function terminalTheme(appearance: AppearanceSettings) {
+  const theme = THEME_PRESETS.find((preset) => preset.id === appearance.theme) ?? THEME_PRESETS[0];
+  return {
+    background: theme.terminal,
+    foreground: "#e8edf4",
+    cursor: appearance.accentColor,
+    selectionBackground: `${appearance.accentColor}55`,
+    scrollbarSliderBackground: "#8a96a82e",
+    scrollbarSliderHoverBackground: "#8a96a855",
+    scrollbarSliderActiveBackground: `${appearance.accentColor}99`,
+  };
+}
 
 export function TerminalView({
   connection,
   shell,
   appearance,
+  onSession,
 }: {
   connection?: TerminalConnection;
   shell?: LocalShell;
   appearance: AppearanceSettings;
+  onSession?: (sessionId: string | null) => void;
 }) {
+  const onSessionRef = useRef(onSession);
+  onSessionRef.current = onSession;
   const hostRef = useRef<HTMLDivElement>(null);
   const sessionIdRef = useRef("");
   const terminalRef = useRef<Terminal | null>(null);
@@ -90,15 +113,12 @@ export function TerminalView({
     }
 
     const terminal = new Terminal({
-      cursorBlink: true,
+      cursorBlink: appearance.cursorBlink,
+      cursorStyle: appearance.cursorStyle,
+      scrollback: appearance.scrollback,
       fontFamily: resolveCodeFont(appearance),
       fontSize: appearance.codeFontSize,
-      theme: {
-        background: (THEME_PRESETS.find((theme) => theme.id === appearance.theme) ?? THEME_PRESETS[0]).terminal,
-        foreground: "#e8edf4",
-        cursor: appearance.accentColor,
-        selectionBackground: `${appearance.accentColor}55`,
-      },
+      theme: terminalTheme(appearance),
     });
     const fitAddon = new FitAddon();
     const searchAddon = new SearchAddon();
@@ -128,18 +148,26 @@ export function TerminalView({
       );
 
       try {
-        const sessionId = connection
-          ? await invoke<string>("create_ssh_terminal", {
-              host: connection.host,
-              username: connection.username,
-              port: connection.port,
-              hostId: connection.hostId,
-              authMethod: connection.authMethod,
-              privateKeyPath: connection.privateKeyPath,
-            })
-          : await invoke<string>("create_terminal", { shell });
+        const telnet = connection?.protocol === "telnet";
+        const sessionId = telnet
+          ? await invoke<string>("create_telnet_terminal", { host: connection.host, port: connection.port })
+          : connection
+            ? await invoke<string>("create_ssh_terminal", {
+                host: connection.host,
+                username: connection.username,
+                port: connection.port,
+                hostId: connection.hostId,
+                authMethod: connection.authMethod,
+                privateKeyPath: connection.privateKeyPath,
+              })
+            : await (async () => {
+              const chosen = (shell ?? appearance.defaultShell.trim()) || undefined;
+              const args = chosen && chosen === appearance.defaultShell.trim() ? splitArgs(appearance.shellArgs) : [];
+              return invoke<string>("create_terminal", { shell: chosen, shellArgs: args });
+            })();
         sessionIdRef.current = sessionId;
-        setStatus(connection ? "SSH process started" : "Shell running");
+        onSessionRef.current?.(sessionId);
+        setStatus(telnet ? "Telnet connected" : connection ? "SSH process started" : "Shell running");
         await invoke("resize_terminal", {
           sessionId,
           cols: terminal.cols,
@@ -158,21 +186,28 @@ export function TerminalView({
       });
     });
 
+    let frame = 0;
     const resizeObserver = new ResizeObserver(() => {
-      fitRef.current?.fit();
-      if (sessionIdRef.current) {
-        void invoke("resize_terminal", {
-          sessionId: sessionIdRef.current,
-          cols: terminal.cols,
-          rows: terminal.rows,
-        });
-      }
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        if (!hostRef.current || hostRef.current.clientHeight === 0) return;
+        fitRef.current?.fit();
+        if (sessionIdRef.current) {
+          void invoke("resize_terminal", {
+            sessionId: sessionIdRef.current,
+            cols: terminal.cols,
+            rows: terminal.rows,
+          });
+        }
+      });
     });
     resizeObserver.observe(hostRef.current);
 
     return () => {
+      cancelAnimationFrame(frame);
       onData.dispose();
       resizeObserver.disconnect();
+      onSessionRef.current?.(null);
       for (const unlisten of unlisteners) unlisten();
       if (sessionIdRef.current) {
         void invoke("close_terminal", { sessionId: sessionIdRef.current });
@@ -185,22 +220,19 @@ export function TerminalView({
   useEffect(() => {
     const terminal = terminalRef.current;
     if (!terminal) return;
-    const theme = THEME_PRESETS.find((preset) => preset.id === appearance.theme) ?? THEME_PRESETS[0];
     terminal.options.fontFamily = resolveCodeFont(appearance);
     terminal.options.fontSize = appearance.codeFontSize;
-    terminal.options.theme = {
-      background: theme.terminal,
-      foreground: "#e8edf4",
-      cursor: appearance.accentColor,
-      selectionBackground: `${appearance.accentColor}55`,
-    };
+    terminal.options.cursorStyle = appearance.cursorStyle;
+    terminal.options.cursorBlink = appearance.cursorBlink;
+    terminal.options.scrollback = appearance.scrollback;
+    terminal.options.theme = terminalTheme(appearance);
     fitRef.current?.fit();
-  }, [appearance.accentColor, appearance.codeFontSize, appearance.theme]);
+  }, [appearance.accentColor, appearance.codeFontSize, appearance.theme, appearance.cursorStyle, appearance.cursorBlink, appearance.scrollback]);
 
   return (
     <div className="terminal-panel">
       <div className="terminal-toolbar">
-        <span>{connection ? `SSH · ${connection.label}` : "Local Terminal"}</span>
+        <span>{connection ? `${connection.protocol === "telnet" ? "Telnet" : "SSH"} · ${connection.label}` : "Local Terminal"}</span>
         <span className="status">{status}</span>
       </div>
       <div className="terminal-host" ref={hostRef} onContextMenu={openContextMenu} />

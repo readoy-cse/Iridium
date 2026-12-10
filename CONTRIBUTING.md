@@ -5,3 +5,4 @@
 3. Make one scoped, tested change at a time.
 4. Update architecture and handoff documentation with significant changes.
 5. Never commit credentials, private keys, or machine-specific secrets.
+
