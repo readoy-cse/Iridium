@@ -25,6 +25,7 @@ Repository assessment found no existing Iridium implementation. A Tauri 2/React/
 - VS Code-style editor bindings and workspace shortcuts; quick New Host action in the Session Browser
 - Compact, full-width top bar spans above the rail, side panel, and workspace; it keeps Terminal/View/Help first, saved-host search centered, and terminal/file/remote/split actions at the end
 - Text-file safety limits: 4 MB maximum, valid UTF-8 only; remote SFTP requires a trusted host key and key/agent authentication, including a selected private key when configured
+- SFTP browser: remote files can be opened directly into workspace Monaco editor tabs by double-click or the Open button; saving writes the file back through authenticated remote text-file commands
 - Network Tools (`src/NetworkTools.tsx`): the rail's Network Tools button opens a left panel listing the tools in groups (Connectivity: Port scan, Ping, Traceroute; Lookup: DNS lookup, WHOIS; Web: HTTP check, TLS certificate; Utilities: Subnet calculator, Wake-on-LAN); the selected tool fills the page (no tabs on the page). Page layout: eyebrow + tool header, form card with target field, quick-target chips (This computer, saved hosts, last 6 targets kept in localStorage `iridium.netTargets`) and tool options, then results or a Ready state. Port scan: quick-range presets, progress state, summary strip and a table of open ports with service name, what each is used for (built-in table of ~80 well-known ports in `src-tauri/src/port_info.rs`) and, for localhost scans, the listening process name and PID (`netstat -ano` + `tasklist` on Windows, `lsof` on macOS/Linux; best effort). Ping: 4/10/20 packets, live per-reply latency bars and table, loss/min/avg/max. Traceroute: live hop table (3 probes, average, latency bar), reached/not-reached banner, Stop button. If another tool is still running, a banner offers Stop. Results can be copied as text
 - Ping and traceroute (`src-tauri/src/net_tools.rs`) run the system `ping` and `tracert -d`/`traceroute -n` and stream parsed results to the UI through Tauri channels; output parsing does not depend on the display language; `cancel_network_tool` kills a running tool
 - DevOps tools (`src/NetworkExtras.tsx`, shared helpers and the tool list in `src/netShared.tsx`; all keep their results when you switch tools): **DNS lookup** (`src-tauri/src/dns_lookup.rs`, own DNS client over UDP with TCP fallback; A/AAAA/CNAME/MX/NS/TXT/SOA/SRV/CAA, PTR for IP input; resolver 1.1.1.1, 8.8.8.8, 9.9.9.9 or a custom IP), **WHOIS** (`whois_lookup.rs`, TCP 43 starting at whois.iana.org and following up to 3 referrals), **HTTP check** and **TLS certificate** (`web_check.rs`, hand-written HTTP/1.1 client over rustls: status, redirect chain, headers, DNS/connect/TLS/wait/download timings, optional "Ignore TLS errors"; TLS check reads the chain with x509-parser and reports trust against the webpki-roots store, host-name match, expiry, key, SANs, SHA-256 fingerprint, and still shows an untrusted chain), **Subnet calculator** (pure TypeScript, IPv4 CIDR/netmask, binary view, split into smaller subnets), **Wake-on-LAN** (`wake_on_lan.rs`, UDP broadcast magic packet, default port 9; no reply is possible). Recent inputs for these tools are kept in localStorage (no secrets)
@@ -35,6 +36,11 @@ Repository assessment found no existing Iridium implementation. A Tauri 2/React/
 - The icon rail's Tools option opens a searchable, categorized in-app side panel; Text Editor is a separate rail action; terminal right-click menu supports copy and paste
 - Session Browser/Tools panel defaults are narrower and denser; pointer and keyboard resizing remain available
 - Appearance settings provide Midnight, Ocean, Violet, Forest, and Ember themes, a custom accent picker, interface/code font choices including custom installed font names, and adjustable code font size; preferences persist locally and can be reset
+- Settings now include a Copyright tab for Iridium and third-party technology credits
+- Copyright tab uses a redesigned author profile card, icon-based social links, app details strip, and compact technology chips
+- Local terminal sessions accept an optional working directory; `Ctrl+~` and the Terminal menu open a terminal in the workspace folder or active local file directory
+- The Windows low-level hotkey hook tracks Win and Space state and improves Win+Space command-palette handling
+- App icons and the web favicon are generated from `src-tauri/icons/app-icon.svg`
 
 - VS Code-style Explorer (`src/FileExplorer.tsx`, `src-tauri/src/file_explorer.rs`): rail Files button / Ctrl+Shift+E opens an Explorer side panel; File menu has Open file/Open folder/Close folder. Lazy folder tree (folders first), expand/collapse, keyboard nav (arrows, Enter, F2 rename, Del delete), inline New File/New Folder/Rename, right-click menu, refresh on window focus, active-file highlight, last folder remembered in localStorage `iridium.workspaceFolder`. Dragging a folder or file onto the window opens it (Tauri drag-drop event + `path_kind`). Opening an already-open file focuses its tab; rename/delete update open tabs. Local only (no remote folders)
 
@@ -50,14 +56,18 @@ Repository assessment found no existing Iridium implementation. A Tauri 2/React/
 - Note: the earlier lines in this file that say "the selected tool fills the page (no tabs on the page)" and that the Tools panel lists Settings are superseded by the tab behaviour above
 
 - App logo: source is `src-tauri/icons/app-icon.svg` (dark glass squircle, iridescent cyan-to-pink `>` terminal prompt plus an I-beam text caret that also reads as the I of Iridium). All app icons (ico, icns, png sizes) are generated from it with `npx tauri icon src-tauri/icons/app-icon.svg` (delete the generated `android`/`ios` folders if not needed); the same SVG is the web favicon (`public/iridium.svg`)
+- SFTP page (`src/SftpPage.tsx`, `src-tauri/src/sftp.rs`): native russh/russh-sftp client with local and remote panes, browse/rename/delete/new folder, recursive upload/download with progress and cancel, known_hosts verification with fingerprint confirmation, agent/key/password auth. Also: pointer-based drag and drop between panes and from Explorer onto the remote pane, and an SFTP button on SSH terminal toolbars that opens and connects. Drag and drop and the button were only build-checked (`npm run build`), not run in the desktop window. See `docs/modules/SFTP.md`
+
 ## Not implemented
 
 - Native russh-based SSH engine
-- Full SFTP file browser and transfer manager (remote text editing is implemented as a limited workflow)
+- SFTP transfer queue/resume, chmod (the two-pane SFTP browser itself is implemented; see below)
 - SQLite persistence
 - Password-only SFTP authentication and Android secure credential storage
 
 ## Verification
+
+- SFTP: `cargo test --lib` 76 passed (8 new in `sftp.rs`: path helpers, permission strings, upload planning, local listing), `npm run build` passes. NOT tested against a real SSH server (none available on this PC) and not run in the desktop window: connect, host-key prompt, listing, transfers and every auth method still need a manual check
 
 - Pointer-based tab drag, split auto-collapse and the Win+Space hook (`hotkey.rs`) were built (`tsc`, `npm run build`, `cargo test` 69 passed) but not exercised in the desktop window
 

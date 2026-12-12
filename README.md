@@ -74,7 +74,8 @@ center, and Terminal, New file, Open file, Remote, and Split actions on the righ
 Each workspace pane keeps its own tabs. The editor supports common VS
 Code-style shortcuts, including `Ctrl+S` to save, `Ctrl+F` to find, and
 `Ctrl+H` to replace. Workspace shortcuts include `Ctrl+\` to toggle the split,
-`Ctrl+1`/`Ctrl+2` to choose a pane, and `Ctrl+O` to open a local file.
+`Ctrl+1`/`Ctrl+2` to choose a pane, `Ctrl+O` to open a local file, and
+`Ctrl+~` to open a terminal in the current workspace folder or active file's directory.
 
 SSH profiles support the system's default key/agent, a selected private-key
 file, or password authentication. Remembered passwords are stored in the

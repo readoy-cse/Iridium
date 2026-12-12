@@ -6,6 +6,7 @@ mod hotkey;
 mod net_tools;
 mod port_info;
 mod port_scan;
+mod sftp;
 mod shells;
 mod telnet;
 mod terminal;
@@ -27,6 +28,7 @@ pub fn run() {
         })
         .manage(terminal::TerminalManager::default())
         .manage(net_tools::NetToolState::default())
+        .manage(sftp::SftpManager::default())
         .invoke_handler(tauri::generate_handler![
             port_scan::scan_ports,
             net_tools::ping_host,
@@ -55,6 +57,21 @@ pub fn run() {
             file_explorer::rename_entry,
             file_explorer::delete_entry,
             file_explorer::path_kind,
+            sftp::sftp_connect,
+            sftp::sftp_disconnect,
+            sftp::sftp_list,
+            sftp::sftp_read_text,
+            sftp::sftp_write_text,
+            sftp::sftp_mkdir,
+            sftp::sftp_rename,
+            sftp::sftp_delete,
+            sftp::sftp_local_list,
+            sftp::sftp_local_mkdir,
+            sftp::sftp_local_rename,
+            sftp::sftp_local_delete,
+            sftp::sftp_upload,
+            sftp::sftp_download,
+            sftp::sftp_cancel_transfer,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

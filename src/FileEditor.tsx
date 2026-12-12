@@ -97,7 +97,12 @@ export function FileEditor({
     const load = async () => {
       try {
         const text = tab.origin === "remote"
-          ? await invoke<string>("read_remote_text_file", {
+          ? tab.connection?.sftpSessionId
+            ? await invoke<string>("sftp_read_text", {
+                sessionId: tab.connection.sftpSessionId,
+                remotePath: tab.path,
+              })
+            : await invoke<string>("read_remote_text_file", {
               host: tab.connection?.host,
               username: tab.connection?.username,
               port: tab.connection?.port,
@@ -165,14 +170,22 @@ export function FileEditor({
     setError("");
     try {
       if (tab.origin === "remote" && tab.connection) {
-        await invoke("write_remote_text_file", {
+        if (tab.connection.sftpSessionId) {
+          await invoke("sftp_write_text", {
+            sessionId: tab.connection.sftpSessionId,
+            remotePath: tab.path,
+            content,
+          });
+        } else {
+          await invoke("write_remote_text_file", {
           host: tab.connection.host,
           username: tab.connection.username,
           port: tab.connection.port,
           remotePath: tab.path,
           privateKeyPath: tab.connection.privateKeyPath,
           content,
-        });
+          });
+        }
       } else {
         await invoke("write_text_file", { path: tab.path, content });
       }

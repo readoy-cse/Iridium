@@ -52,13 +52,16 @@ export interface OpenTerminalInfo {
 }
 
 export interface WorkspaceViewHandle {
-  openTerminal: (connection?: TerminalConnection, shell?: LocalShell) => void;
+  openTerminal: (connection?: TerminalConnection, shell?: LocalShell, cwd?: string) => void;
   openNetworkTool: (tool: NetTool) => void;
-  openPage: (page: PageId) => void;
+  openPage: (page: PageId, paneId?: PaneId) => void;
   listTerminals: () => OpenTerminalInfo[];
   sendToTerminals: (tabIds: string[], text: string) => Promise<number>;
   openLocalFile: () => void;
   openRemoteFile: () => void;
+  openRemoteTextFile: (connection: TerminalConnection, path: string) => void;
+  openSftp: (hostId: string) => void;
+  openSftpFull: (hostId: string) => void;
   newTextFile: () => void;
   toggleSplit: () => void;
   openFilePath: (path: string) => void;
@@ -104,14 +107,17 @@ export const WorkspaceView = forwardRef<
     onActiveFileChange?: (path: string | null) => void;
     onActiveNetToolChange?: (tool: NetTool | null) => void;
     onActivePageChange?: (page: PageId | null) => void;
-    renderPage: (page: PageId) => ReactNode;
+    onOpenSftp?: (connection: TerminalConnection) => void;
+    renderPage: (page: PageId, compact?: boolean) => ReactNode;
     workspaceFolder?: string | null;
     onRevealInExplorer?: (path: string) => void;
   }
->(function WorkspaceView({ appearance, hosts, visible, onSplitChange, onAddHost, onActivate, onNotice, onActiveFileChange, onActiveNetToolChange, onActivePageChange, renderPage, workspaceFolder, onRevealInExplorer }, ref) {
+>(function WorkspaceView({ appearance, hosts, visible, onSplitChange, onAddHost, onActivate, onNotice, onActiveFileChange, onActiveNetToolChange, onActivePageChange, onOpenSftp, renderPage, workspaceFolder, onRevealInExplorer }, ref) {
   const [panes, setPanes] = useState<Record<PaneId, PaneState>>(initialPanes);
   const [activePaneId, setActivePaneId] = useState<PaneId>("left");
   const [split, setSplit] = useState(false);
+  const [splitRatio, setSplitRatio] = useState(52);
+  const splitDrag = useRef<number | null>(null);
   const [remoteFileOpen, setRemoteFileOpen] = useState(false);
   const [remoteHostId, setRemoteHostId] = useState("");
   const [remotePath, setRemotePath] = useState("");
@@ -137,7 +143,7 @@ export const WorkspaceView = forwardRef<
   }, [activePaneId, onActivate]);
 
   const activeVisiblePane: PaneId = split ? activePaneId : "left";
-  const openTerminal = useCallback((connection?: TerminalConnection, paneId = activeVisiblePane, shell?: LocalShell) => {
+  const openTerminal = useCallback((connection?: TerminalConnection, paneId = activeVisiblePane, shell?: LocalShell, cwd?: string) => {
     const chosen = shell ?? (appearance.defaultShell.trim() || undefined);
     const shellTitle = chosen === "pwsh" ? "PowerShell" : chosen === "cmd" ? "Command Prompt" : chosen === "wsl" ? "WSL"
       : chosen ? (chosen.split(/[\\/]/).pop() ?? chosen).replace(/\.exe$/i, "") : "Local Terminal";
@@ -147,6 +153,7 @@ export const WorkspaceView = forwardRef<
       title: connection?.label ?? shellTitle,
       connection,
       shell,
+      cwd,
     }, paneId);
   }, [activeVisiblePane, addTab, appearance.defaultShell]);
 
@@ -164,19 +171,61 @@ export const WorkspaceView = forwardRef<
     addTab({ id: crypto.randomUUID(), kind: "network", title: info?.label ?? "Network tool", tool }, activeVisiblePane);
   }, [activeVisiblePane, addTab, onActivate]);
 
-  const openPage = useCallback((page: PageId) => {
-    for (const paneId of ["left", "right"] as const) {
-      const existing = panesRef.current[paneId].tabs.find((tab) => tab.kind === "page" && tab.page === page);
+  const openPage = useCallback((page: PageId, paneId: PaneId = "left") => {
+    for (const existingPaneId of ["left", "right"] as const) {
+      const existing = panesRef.current[existingPaneId].tabs.find((tab) => tab.kind === "page" && tab.page === page);
       if (existing) {
-        setPanes((current) => ({ ...current, [paneId]: { ...current[paneId], activeTabId: existing.id } }));
+        setPanes((current) => {
+          if (existingPaneId === paneId) {
+            return { ...current, [paneId]: { ...current[paneId], activeTabId: existing.id } };
+          }
+          const sourceTabs = current[existingPaneId].tabs.filter((tab) => tab.id !== existing.id);
+          const sourceActive = sourceTabs.some((tab) => tab.id === current[existingPaneId].activeTabId)
+            ? current[existingPaneId].activeTabId
+            : sourceTabs[sourceTabs.length - 1]?.id ?? null;
+          return {
+            ...current,
+            [existingPaneId]: { tabs: sourceTabs, activeTabId: sourceActive },
+            [paneId]: { tabs: [...current[paneId].tabs, existing], activeTabId: existing.id },
+          };
+        });
         setActivePaneId(paneId);
         onActivate();
         return;
       }
     }
     const title = page === "home" ? "Home" : page === "sftp" ? "SFTP" : page === "monitor" ? "Monitor" : page === "find" ? "Find" : page === "folders" ? "Folders" : "Sessions";
-    addTab({ id: crypto.randomUUID(), kind: "page", title, page }, "left");
+    addTab({ id: crypto.randomUUID(), kind: "page", title, page }, paneId);
   }, [addTab, onActivate]);
+
+  const openSftp = useCallback((_hostId: string) => {
+    setSplit(true);
+    openPage("sftp", "right");
+  }, [openPage]);
+
+  const openSftpFull = useCallback((_hostId: string) => {
+    setPanes((current) => {
+      let sftpTab: WorkspaceTab | null = null;
+      for (const paneId of ["left", "right"] as const) {
+        sftpTab = current[paneId].tabs.find((tab) => tab.kind === "page" && tab.page === "sftp") ?? sftpTab;
+      }
+      if (!sftpTab) return current;
+      return {
+        left: {
+          tabs: [...current.left.tabs.filter((tab) => tab.id !== sftpTab!.id), sftpTab],
+          activeTabId: sftpTab.id,
+        },
+        right: {
+          tabs: current.right.tabs.filter((tab) => tab.id !== sftpTab!.id),
+          activeTabId: current.right.tabs.some((tab) => tab.id === current.right.activeTabId && tab.id !== sftpTab!.id)
+            ? current.right.activeTabId
+            : current.right.tabs.find((tab) => tab.id !== sftpTab!.id)?.id ?? null,
+        },
+      };
+    });
+    setSplit(false);
+    setActivePaneId("left");
+  }, []);
 
   const listTerminals = useCallback((): OpenTerminalInfo[] => {
     const list: OpenTerminalInfo[] = [];
@@ -255,6 +304,18 @@ export const WorkspaceView = forwardRef<
     setRemoteFileOpen(true);
   }, [activeVisiblePane, hosts, onNotice]);
 
+  const openRemoteTextFile = useCallback((connection: TerminalConnection, path: string, paneId = activeVisiblePane) => {
+    addTab({
+      id: crypto.randomUUID(),
+      kind: "editor",
+      title: fileName(path),
+      origin: "remote",
+      path,
+      connection,
+      dirty: false,
+    }, paneId);
+  }, [activeVisiblePane, addTab]);
+
   const openFilePath = useCallback((path: string) => {
     const wanted = normalisePath(path);
     for (const paneId of ["left", "right"] as const) {
@@ -314,16 +375,19 @@ export const WorkspaceView = forwardRef<
     openFilePath,
     renamePath,
     deletePath,
-    openTerminal: (connection, shell) => openTerminal(connection, undefined, shell),
+    openTerminal: (connection, shell, cwd) => openTerminal(connection, undefined, shell, cwd),
     openNetworkTool,
     openPage,
     listTerminals,
     sendToTerminals,
     openLocalFile: () => void openLocalFile(),
     openRemoteFile: () => openRemoteFile(),
+    openRemoteTextFile,
+    openSftp,
+    openSftpFull,
     newTextFile: () => newTextFile(),
     toggleSplit,
-  }), [newTextFile, openLocalFile, openRemoteFile, openTerminal, openNetworkTool, openPage, listTerminals, sendToTerminals, toggleSplit, openFilePath, renamePath, deletePath]);
+  }), [newTextFile, openLocalFile, openRemoteFile, openRemoteTextFile, openSftp, openSftpFull, openTerminal, openNetworkTool, openPage, listTerminals, sendToTerminals, toggleSplit, openFilePath, renamePath, deletePath]);
 
   useEffect(() => onSplitChange(split), [onSplitChange, split]);
 
@@ -588,6 +652,29 @@ export const WorkspaceView = forwardRef<
     window.addEventListener("pointercancel", finish);
   };
 
+  const startSplitResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    splitDrag.current = event.clientX;
+    event.currentTarget.setPointerCapture(event.pointerId);
+  };
+
+  const moveSplitResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    if (splitDrag.current === null) return;
+    const paneElement = event.currentTarget.parentElement;
+    if (!paneElement) return;
+    const rect = paneElement.getBoundingClientRect();
+    const ratio = ((event.clientX - rect.left) / rect.width) * 100;
+    setSplitRatio(Math.max(25, Math.min(75, ratio)));
+  };
+
+  const stopSplitResize = (event: React.PointerEvent<HTMLDivElement>) => {
+    splitDrag.current = null;
+    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+      event.currentTarget.releasePointerCapture(event.pointerId);
+    }
+  };
+
   const closeActiveTab = () => {
     const activeTabId = panes[activePaneId].activeTabId;
     if (activeTabId) closeTab(activePaneId, activeTabId);
@@ -638,11 +725,16 @@ export const WorkspaceView = forwardRef<
 
   return (
     <div className="workspace-tabs">
-      <div className={split ? "workspace-panes is-split" : "workspace-panes"}>
+      <div
+        className={split ? "workspace-panes is-split" : "workspace-panes"}
+        style={split ? {
+          gridTemplateColumns: `minmax(220px, ${splitRatio}fr) 5px minmax(220px, ${100 - splitRatio}fr)`,
+        } : undefined}
+      >
         {(["left", "right"] as const).map((paneId) => {
           const pane = panes[paneId];
           if (paneId === "right" && !split) return null;
-          const column = paneId === "right" ? 2 : 1;
+          const column = paneId === "right" && split ? 3 : 1;
           return (
             <div
               className={`workspace-tab-strip ${paneId === "right" ? "right-pane" : ""} ${dropTarget?.paneId === paneId && !dropTarget.beforeId ? "drop-end" : ""}`}
@@ -703,10 +795,23 @@ export const WorkspaceView = forwardRef<
           );
         })}
 
+        {split && (
+          <div
+            className="workspace-pane-resizer"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="Resize workspace panes"
+            style={{ gridColumn: 2, gridRow: "1 / 3" }}
+            onPointerDown={startSplitResize}
+            onPointerMove={moveSplitResize}
+            onPointerUp={stopSplitResize}
+          />
+        )}
+
         {(["left", "right"] as const).flatMap((paneId) => {
           const pane = panes[paneId];
           const paneVisible = paneId === "left" || split;
-          const column = paneId === "right" && split ? 2 : 1;
+          const column = paneId === "right" && split ? 3 : 1;
           const surfaceProps = (tabActive: boolean) => ({
             className: `workspace-tab-surface ${tabActive && paneVisible ? "active" : ""} ${paneId === "right" && split ? "right-pane" : ""} ${activePaneId === paneId ? "focused" : ""}`,
             style: { gridColumn: column, gridRow: 2 },
@@ -721,14 +826,16 @@ export const WorkspaceView = forwardRef<
                   <TerminalView
                     connection={tab.connection}
                     shell={tab.shell}
+                    cwd={tab.cwd}
                     appearance={appearance}
+                    onOpenSftp={onOpenSftp}
                     onSession={(sessionId) => {
                       if (sessionId) sessionIds.current.set(tab.id, sessionId);
                       else sessionIds.current.delete(tab.id);
                     }}
                   />
                 ) : tab.kind === "page" ? (
-                  <div className="network-tab">{renderPage(tab.page)}</div>
+                  <div className="network-tab">{renderPage(tab.page, paneId === "right" && split)}</div>
                 ) : tab.kind === "network" ? (
                   <div className="network-tab">
                     {isExtraTool(tab.tool)

@@ -20,10 +20,15 @@ import {
   FilePlus2,
   Files,
   Folder,
+  GitBranch,
+  Globe,
   Grid2X2,
   House,
   List,
+  ExternalLink,
   Monitor,
+  Minus,
+  Maximize2,
   Network,
   Palette,
   PanelLeftClose,
@@ -59,7 +64,10 @@ import type { OpenTerminalInfo } from "./WorkspaceView";
 import type { PageId } from "./workspaceTypes";
 import { open as choosePrivateKey } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { openUrl } from "@tauri-apps/plugin-opener";
 import { FileExplorer } from "./FileExplorer";
+import { SftpPage } from "./SftpPage";
 import {
   APPEARANCE_STORAGE_KEY,
   CODE_FONT_OPTIONS,
@@ -202,6 +210,14 @@ function isTauriApp() {
   return "__TAURI_INTERNALS__" in window;
 }
 
+function openExternalLink(url: string) {
+  if (isTauriApp()) {
+    void openUrl(url).catch(() => window.open(url, "_blank", "noopener,noreferrer"));
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
+}
+
 function normalizeHostProfile(value: unknown): Host | null {
   if (!isRecord(value) || typeof value.address !== "string" || !value.address.trim()) return null;
   const address = value.address.trim();
@@ -264,10 +280,11 @@ function Modal({
 
 function MainApp() {
   const [activePage, setActivePage] = useState<PageId | null>(null);
+  const [sftpRequest, setSftpRequest] = useState({ hostId: "", nonce: 0 });
   const [activeNetTool, setActiveNetTool] = useState<NetTool | null>(null);
   const [collapsing, setCollapsing] = useState(false);
   const [shells, setShells] = useState<ShellInfo[]>([]);
-  const [settingsTab, setSettingsTab] = useState<"appearance" | "terminal">("appearance");
+  const [settingsTab, setSettingsTab] = useState<"appearance" | "terminal" | "copyright">("appearance");
   const [multiTerminals, setMultiTerminals] = useState<OpenTerminalInfo[]>([]);
   const homeOpened = useRef(false);
   const [sessionPanelVisible, setSessionPanelVisible] = useState(() => window.innerWidth > 520);
@@ -285,6 +302,7 @@ function MainApp() {
     normalizeAppearance(readStored<unknown>(APPEARANCE_STORAGE_KEY, DEFAULT_APPEARANCE)),
   );
   const [selectedGroup, setSelectedGroup] = useState("my-servers");
+  const [expandedGroups, setExpandedGroups] = useState<string[]>(["my-servers"]);
   const [search, setSearch] = useState("");
   const [quickTarget, setQuickTarget] = useState("");
   const [modal, setModal] = useState<"host" | "group" | "palette" | "settings" | "multiexec" | null>(null);
@@ -296,6 +314,8 @@ function MainApp() {
   const [activeFilePath, setActiveFilePath] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
   const [toolSearch, setToolSearch] = useState("");
+  const [hostDragTarget, setHostDragTarget] = useState<{ hostId?: string; groupId?: string } | null>(null);
+  const hostJustDragged = useRef(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const workspaceRef = useRef<WorkspaceViewHandle>(null);
   const sessionPanelDrag = useRef<{ pointerId: number; startX: number; startWidth: number } | null>(null);
@@ -394,6 +414,21 @@ function MainApp() {
 
   const openLocalTerminal = () => openShell();
 
+  const terminalDirectory = () => {
+    if (workspaceFolder) return workspaceFolder;
+    if (activeFilePath) {
+      const normalized = activeFilePath.replace(/[\\/]+$/, "");
+      const separator = Math.max(normalized.lastIndexOf("/"), normalized.lastIndexOf("\\"));
+      return separator > 0 ? normalized.slice(0, separator) : null;
+    }
+    return null;
+  };
+
+  const openTerminalInFolder = () => {
+    const directory = terminalDirectory();
+    workspaceRef.current?.openTerminal(undefined, undefined, directory ?? undefined);
+  };
+
   const openTextEditor = () => {
     workspaceRef.current?.newTextFile();
   };
@@ -463,6 +498,9 @@ function MainApp() {
       else if (payload.type === "leave") setDropActive(false);
       else if (payload.type === "drop") {
         setDropActive(false);
+        // Drops onto the SFTP page are uploads, handled there.
+        const ratio = window.devicePixelRatio || 1;
+        if (document.elementFromPoint(payload.position.x / ratio, payload.position.y / ratio)?.closest(".sftp-page")) return;
         void openDroppedPathsRef.current(payload.paths).catch((reason) => setNotice(String(reason)));
       }
     }).then((fn) => { if (cancelled) fn(); else unlisten = fn; });
@@ -479,6 +517,9 @@ function MainApp() {
         event.preventDefault();
         if (sessionPanelVisible && sidePanelMode === "explorer") setSessionPanelVisible(false);
         else showExplorer();
+      } else if ((event.ctrlKey || event.metaKey) && (event.code === "Backquote" || event.key === "`" || event.key === "~")) {
+        event.preventDefault();
+        openTerminalInFolder();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -607,6 +648,81 @@ function MainApp() {
     }
     setHosts((current) => current.filter((host) => host.id !== id));
     setNotice("Host removed");
+  };
+
+  const toggleGroup = (groupId: string) => {
+    setExpandedGroups((current) =>
+      current.includes(groupId)
+        ? current.filter((id) => id !== groupId)
+        : [...current, groupId],
+    );
+  };
+
+  const moveHostToGroup = (hostId: string, groupId: string) => {
+    setHosts((current) => current.map((host) => (
+      host.id === hostId ? { ...host, groupId } : host
+    )));
+  };
+
+  const moveHostBefore = (hostId: string, targetHostId: string) => {
+    setHosts((current) => {
+      const moving = current.find((host) => host.id === hostId);
+      const target = current.find((host) => host.id === targetHostId);
+      if (!moving || !target || moving.id === target.id) return current;
+      const targetGroupId = target.groupId;
+      const remaining = current.filter((host) => host.id !== hostId);
+      const targetIndex = remaining.findIndex((host) => host.id === targetHostId);
+      const moved = { ...moving, groupId: targetGroupId };
+      const next = [...remaining];
+      next.splice(targetIndex < 0 ? next.length : targetIndex, 0, moved);
+      return next;
+    });
+  };
+
+  const startSessionHostDrag = (event: ReactPointerEvent<HTMLButtonElement>, host: Host) => {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let active = false;
+    let target: { hostId?: string; groupId?: string } | null = null;
+
+    const onMove = (move: PointerEvent) => {
+      if (!active && Math.hypot(move.clientX - startX, move.clientY - startY) < 6) return;
+      active = true;
+      const element = document.elementFromPoint(move.clientX, move.clientY) as HTMLElement | null;
+      const hostElement = element?.closest<HTMLElement>("[data-session-host-id]");
+      const groupElement = element?.closest<HTMLElement>("[data-session-group-id]");
+      target = hostElement?.dataset.sessionHostId
+        ? { hostId: hostElement.dataset.sessionHostId }
+        : groupElement?.dataset.sessionGroupId
+          ? { groupId: groupElement.dataset.sessionGroupId }
+          : null;
+      setHostDragTarget(target);
+    };
+
+    const finish = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", finish);
+      window.removeEventListener("pointercancel", finish);
+      if (active) {
+        hostJustDragged.current = true;
+        window.setTimeout(() => { hostJustDragged.current = false; }, 0);
+        const droppedTarget = target;
+        if (droppedTarget?.hostId) moveHostBefore(host.id, droppedTarget.hostId);
+        else if (droppedTarget?.groupId) {
+          const groupId = droppedTarget.groupId;
+          moveHostToGroup(host.id, groupId);
+          setSelectedGroup(groupId);
+          setExpandedGroups((current) => current.includes(groupId) ? current : [...current, groupId]);
+        }
+      }
+      setHostDragTarget(null);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", finish);
+    window.addEventListener("pointercancel", finish);
   };
 
   const exportData = () => {
@@ -749,19 +865,17 @@ function MainApp() {
     ...NET_TOOLS.map((tool): PaletteCommand => ({ id: `net-${tool.id}`, group: "Network tools", label: tool.label, icon: tool.icon, keywords: tool.short, run: () => openNetworkTool(tool.id) })),
   ];
 
-  const renderPage = (page: PageId): ReactNode => {
-    if (page === "sftp") {
-      return (
-        <div className="feature-page">
-          <h1>SFTP</h1>
-          <p>Local file browser</p>
-          <div className="sftp-grid">
-            <section><h3>Local</h3><input type="file" multiple /></section>
-            <section><h3>Remote</h3><p>Select or save an SSH host first.</p></section>
-          </div>
-        </div>
-      );
-    }
+  const renderPage = (page: PageId, compact = false): ReactNode => {
+    if (page === "sftp") return (
+      <SftpPage
+        key={`${page}-${sftpRequest.hostId}-${sftpRequest.nonce}`}
+        hosts={hosts}
+        request={sftpRequest}
+        onOpenRemoteText={(connection, path) => workspaceRef.current?.openRemoteTextFile(connection, path)}
+        onOpenFullSftp={() => workspaceRef.current?.openSftpFull(sftpRequest.hostId)}
+        compact={compact}
+      />
+    );
 
     if (page === "monitor") {
       return <div className="feature-page"><h1>Monitor</h1><div className="metric-card"><span>Active sessions</span><strong>{hosts.length ? 1 : 0}</strong></div></div>;
@@ -782,7 +896,23 @@ function MainApp() {
     const authLabel = (method: SshAuthMethod) =>
       method === "password" ? "Password" : method === "privateKey" ? "Key file" : "SSH agent / default key";
     const hostRow = (host: Host) => (
-      <div className="home-host" key={host.id}>
+      <div
+        className="home-host"
+        key={host.id}
+        draggable
+        onDragStart={(event) => {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("application/x-iridium-host", host.id);
+        }}
+        onDragOver={(event) => event.preventDefault()}
+        onDrop={(event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          event.stopPropagation();
+          const hostId = event.dataTransfer.getData("application/x-iridium-host");
+          if (hostId) moveHostBefore(hostId, host.id);
+        }}
+      >
         <span className="home-host-icon">{host.protocol === "telnet" ? <Cable size={16} /> : <Server size={16} />}</span>
         <div className="home-host-main">
           <strong>{host.name}</strong>
@@ -858,6 +988,18 @@ function MainApp() {
                   key={group.id}
                   aria-pressed={selectedGroup === group.id}
                   onClick={() => setSelectedGroup(group.id)}
+                  onDragOver={(event) => {
+                    event.preventDefault();
+                    event.dataTransfer.dropEffect = "move";
+                  }}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const hostId = event.dataTransfer.getData("application/x-iridium-host");
+                    if (hostId) {
+                      moveHostToGroup(hostId, group.id);
+                      setSelectedGroup(group.id);
+                    }
+                  }}
                 >
                   <span className="group-icon"><Folder size={20} strokeWidth={1.8} /></span>
                   <span><strong>{group.name}</strong><small>{hosts.filter((host) => host.groupId === group.id).length} hosts</small></span>
@@ -865,6 +1007,32 @@ function MainApp() {
               ))}
             </div>
           </section>
+
+          {selectedGroup && (
+            <section className="home-section home-selected-group">
+              <div className="home-section-heading">
+                <div>
+                  <h2>{groups.find((group) => group.id === selectedGroup)?.name ?? "Hosts"}</h2>
+                  <p>Hosts in this folder</p>
+                </div>
+              </div>
+              {hosts.filter((host) => host.groupId === selectedGroup).length === 0 ? (
+                <div className="home-group-empty">No hosts in this folder. Drag a host here to move it.</div>
+              ) : (
+                <div
+                  className="home-hosts"
+                  onDragOver={(event) => event.preventDefault()}
+                  onDrop={(event) => {
+                    event.preventDefault();
+                    const hostId = event.dataTransfer.getData("application/x-iridium-host");
+                    if (hostId) moveHostToGroup(hostId, selectedGroup);
+                  }}
+                >
+                  {hosts.filter((host) => host.groupId === selectedGroup).map(hostRow)}
+                </div>
+              )}
+            </section>
+          )}
 
           {hosts.length === 0 && (
             <section className="home-empty">
@@ -1051,14 +1219,74 @@ function MainApp() {
                     <Icon name="add" />
                   </button>
                 </div>
-                <div className="session-folder">
-                  <button type="button" onClick={() => openPage("home")}><Icon name="chevron" /><Icon name="folder" /><strong>My Servers</strong></button>
+                <div className="session-group-tree">
+                  {groups.map((group) => {
+                    const groupHosts = hosts.filter((host) => host.groupId === group.id && (
+                      !search.trim()
+                      || `${host.name} ${host.address} ${host.username}`.toLowerCase().includes(search.toLowerCase())
+                    ));
+                    const expanded = expandedGroups.includes(group.id);
+                    return (
+                      <div
+                        className={`session-group ${selectedGroup === group.id ? "active" : ""}${hostDragTarget?.groupId === group.id ? " drag-target" : ""}`}
+                        key={group.id}
+                        data-session-group-id={group.id}
+                        onDragOver={(event) => {
+                          event.preventDefault();
+                          event.dataTransfer.dropEffect = "move";
+                        }}
+                        onDrop={(event) => {
+                          event.preventDefault();
+                          const hostId = event.dataTransfer.getData("application/x-iridium-host");
+                          if (hostId) {
+                            moveHostToGroup(hostId, group.id);
+                            setSelectedGroup(group.id);
+                            setExpandedGroups((current) => current.includes(group.id) ? current : [...current, group.id]);
+                          }
+                        }}
+                      >
+                        <button
+                          className="session-folder"
+                          type="button"
+                          onClick={() => {
+                            setSelectedGroup(group.id);
+                            toggleGroup(group.id);
+                            openPage("home");
+                          }}
+                        >
+                          <ChevronDown
+                            size={13}
+                            className={expanded ? "expanded" : ""}
+                          />
+                          <Folder size={15} />
+                          <strong>{group.name}</strong>
+                          <small>{hosts.filter((host) => host.groupId === group.id).length}</small>
+                        </button>
+                        {expanded && (
+                          <div className="session-group-hosts">
+                            {groupHosts.map((host) => (
+                              <button
+                                className={`saved-host${hostDragTarget?.hostId === host.id ? " drag-target" : ""}`}
+                                type="button"
+                                key={host.id}
+                                data-session-host-id={host.id}
+                                title={`Connect to ${host.name}`}
+                                onPointerDown={(event) => startSessionHostDrag(event, host)}
+                                onClick={() => { if (!hostJustDragged.current) connectToHost(host); }}
+                              >
+                                {host.protocol === "telnet"
+                                  ? <Cable size={13} />
+                                  : <SquareTerminal size={13} />}
+                                <span>{host.name}</span>
+                              </button>
+                            ))}
+                            {groupHosts.length === 0 && <span className="session-group-empty">No matching hosts</span>}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
-                {filteredHosts.map((host) => (
-                  <button className="saved-host" type="button" key={host.id} onClick={() => connectToHost(host)}>
-                    {host.protocol === "telnet" ? <span className="icon" aria-hidden="true"><Cable size={14} /></span> : <Icon name="terminal" />}<span>{host.name}</span>
-                  </button>
-                ))}
               </>
             )}
           </aside>
@@ -1085,6 +1313,10 @@ function MainApp() {
       <section className="workspace">
         <nav className="top-menu" aria-label="Application menu">
           <div className="top-menu-start">
+            <div className="window-title" data-tauri-drag-region>
+              <span className="window-mark" aria-hidden="true"><SquareTerminal size={13} /></span>
+              <strong>Iridium</strong>
+            </div>
             {["File", "Terminal", "View", "Help"].map((label) => (
               <div className="menu-wrap" key={label}>
                 <button type="button" onClick={() => showMenu(label)}>{label}</button>
@@ -1098,6 +1330,7 @@ function MainApp() {
                     </>}
                     {label === "Terminal" && <>
                       {menuItem("New local terminal", openLocalTerminal)}
+                      {menuItem("Open terminal in current folder", openTerminalInFolder)}
                       {shells.map((shell) => menuItem(shell.name, () => openShell(shell.path)))}
                       <div className="menu-sep" role="separator" />
                       {menuItem("New host (SSH / Telnet)…", openQuickHost)}
@@ -1147,6 +1380,20 @@ function MainApp() {
               <Columns2 /><span>{workspaceSplit ? "Unsplit" : "Split"}</span>
             </button>
           </div>
+          <div className="window-controls" aria-label="Window controls">
+            <button type="button" title="Minimize" aria-label="Minimize" onClick={() => {
+              if (!isTauriApp()) return;
+              void getCurrentWindow().minimize().catch((reason) => setNotice(`Could not minimize: ${String(reason)}`));
+            }}><Minus size={14} /></button>
+            <button type="button" title="Maximize" aria-label="Maximize" onClick={() => {
+              if (!isTauriApp()) return;
+              void getCurrentWindow().toggleMaximize().catch((reason) => setNotice(`Could not resize window: ${String(reason)}`));
+            }}><Maximize2 size={13} /></button>
+            <button className="window-close" type="button" title="Close" aria-label="Close" onClick={() => {
+              if (!isTauriApp()) return;
+              void getCurrentWindow().close().catch((reason) => setNotice(`Could not close window: ${String(reason)}`));
+            }}><X size={14} /></button>
+          </div>
         </nav>
 
         <div className="workspace-tabbed-root">
@@ -1169,6 +1416,10 @@ function MainApp() {
             onActivate={noop}
             onActiveNetToolChange={setActiveNetTool}
             onActivePageChange={setActivePage}
+            onOpenSftp={(connection) => {
+              setSftpRequest((current) => ({ hostId: connection.hostId, nonce: current.nonce + 1 }));
+              workspaceRef.current?.openSftp(connection.hostId);
+            }}
             renderPage={renderPage}
             workspaceFolder={workspaceFolder}
             onRevealInExplorer={showExplorer}
@@ -1214,8 +1465,58 @@ function MainApp() {
           <div className="settings-tabs" role="tablist">
             <button type="button" role="tab" aria-selected={settingsTab === "appearance"} className={settingsTab === "appearance" ? "active" : ""} onClick={() => setSettingsTab("appearance")}>Appearance</button>
             <button type="button" role="tab" aria-selected={settingsTab === "terminal"} className={settingsTab === "terminal" ? "active" : ""} onClick={() => setSettingsTab("terminal")}>Terminal</button>
+            <button type="button" role="tab" aria-selected={settingsTab === "copyright"} className={settingsTab === "copyright" ? "active" : ""} onClick={() => setSettingsTab("copyright")}>Copyright</button>
           </div>
-          {settingsTab === "terminal" ? (
+          {settingsTab === "copyright" ? (
+            <div className="appearance-content copyright-content">
+              <section className="copyright-profile-card">
+                <div className="copyright-profile-top">
+                  <div className="copyright-avatar" aria-hidden="true">SR</div>
+                  <div className="copyright-profile-copy">
+                    <span className="copyright-eyebrow">APPLICATION AUTHOR</span>
+                    <h3>Sakib_H. Readoy</h3>
+                    <p>Jr. DevOps Engineer · Shomvob Technologies Ltd</p>
+                  </div>
+                </div>
+                <div className="copyright-links">
+                  <button type="button" onClick={() => openExternalLink("https://www.linkedin.com/in/readoy-cse")}>
+                    <span className="copyright-link-icon"><ExternalLink size={16} /></span>
+                    <span><small>LinkedIn</small><strong>readoy-cse</strong></span>
+                  </button>
+                  <button type="button" onClick={() => openExternalLink("https://github.com/readoy-cse")}>
+                    <span className="copyright-link-icon"><GitBranch size={16} /></span>
+                    <span><small>GitHub</small><strong>readoy-cse</strong></span>
+                  </button>
+                  <button type="button" onClick={() => openExternalLink("https://readoy.bro.bo")}>
+                    <span className="copyright-link-icon"><Globe size={16} /></span>
+                    <span><small>Portfolio</small><strong>readoy.bro.bo</strong></span>
+                  </button>
+                </div>
+              </section>
+              <section className="copyright-details">
+                <span className="copyright-app-icon"><SquareTerminal size={20} /></span>
+                <div>
+                  <h4>Iridium <span>v0.1.0</span></h4>
+                  <p>Local-first terminal, SSH, SFTP, text editor, and network tools.</p>
+                </div>
+              </section>
+              <footer className="copyright-footer">
+                <p className="copyright-notice">Copyright © 2026 Sakib_H. Readoy. All rights reserved.</p>
+                <div className="copyright-third-party">
+                  <span>Built with</span>
+                <div className="copyright-list">
+                  <span>Tauri</span>
+                  <span>React</span>
+                  <span>TypeScript</span>
+                  <span>Vite</span>
+                  <span>xterm.js</span>
+                  <span>Monaco Editor</span>
+                  <span>Rust and portable-pty</span>
+                </div>
+                </div>
+              </footer>
+            </div>
+          ) : settingsTab === "terminal" ? (
             <TerminalSettings appearance={appearance} shells={shells} onChange={updateAppearance} />
           ) : (
           <div className="appearance-content">

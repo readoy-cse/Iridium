@@ -9,6 +9,9 @@
     "opener:allow-reveal-item-in-dir",
     "dialog:allow-open",
     "dialog:allow-save",
-    "core:event:allow-listen"
+    "core:event:allow-listen",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close"
   ]
 }

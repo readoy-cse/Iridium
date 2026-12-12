@@ -382,8 +382,16 @@ pub fn create_terminal(
     manager: State<'_, TerminalManager>,
     shell: Option<String>,
     shell_args: Option<Vec<String>>,
+    cwd: Option<String>,
 ) -> Result<String, String> {
-    let command = shell_command(shell.as_deref(), &shell_args.unwrap_or_default())?;
+    let mut command = shell_command(shell.as_deref(), &shell_args.unwrap_or_default())?;
+    if let Some(path) = cwd.filter(|path| !path.trim().is_empty()) {
+        let directory = Path::new(&path);
+        if !directory.is_dir() {
+            return Err("The terminal working directory could not be found.".to_string());
+        }
+        command.cwd(directory);
+    }
     spawn_terminal(app, &manager, command, None, None)
 }
 

@@ -26,9 +26,11 @@ use windows_sys::Win32::{
 
 static APP: OnceLock<AppHandle> = OnceLock::new();
 static SPACE_HELD: AtomicBool = AtomicBool::new(false);
+static WIN_HELD: AtomicBool = AtomicBool::new(false);
 
 fn win_is_down() -> bool {
-    unsafe { (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0 }
+    WIN_HELD.load(Ordering::SeqCst) ||
+        unsafe { (GetAsyncKeyState(VK_LWIN as i32) as u16 & 0x8000) != 0 || (GetAsyncKeyState(VK_RWIN as i32) as u16 & 0x8000) != 0 }
 }
 
 fn iridium_is_foreground() -> bool {
@@ -60,8 +62,19 @@ fn cancel_start_menu() {
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
     if code >= 0 {
         let event = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
+        let message = wparam as u32;
+        if event.vkCode == VK_LWIN as u32 || event.vkCode == VK_RWIN as u32 {
+            if message == WM_KEYDOWN || message == WM_SYSKEYDOWN {
+                WIN_HELD.store(true, Ordering::SeqCst);
+            } else if message == WM_KEYUP || message == WM_SYSKEYUP {
+                let combo_was_held = SPACE_HELD.load(Ordering::SeqCst);
+                WIN_HELD.store(false, Ordering::SeqCst);
+                if combo_was_held && iridium_is_foreground() {
+                    return 1;
+                }
+            }
+        }
         if event.vkCode == VK_SPACE as u32 {
-            let message = wparam as u32;
             if (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && win_is_down() && iridium_is_foreground() {
                 if !SPACE_HELD.swap(true, Ordering::SeqCst) {
                     if let Some(app) = APP.get() {

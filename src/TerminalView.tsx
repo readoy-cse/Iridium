@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
+import { FolderTree } from "lucide-react";
 import { SearchAddon } from "@xterm/addon-search";
 import {
   THEME_PRESETS,
@@ -29,6 +30,7 @@ export interface TerminalConnection {
   protocol?: "ssh" | "telnet";
   authMethod: "agent" | "password" | "privateKey";
   privateKeyPath?: string;
+  sftpSessionId?: string;
 }
 
 /** "pwsh" | "cmd" | "wsl", or the path of any installed shell. */
@@ -54,11 +56,15 @@ function terminalTheme(appearance: AppearanceSettings) {
 export function TerminalView({
   connection,
   shell,
+  cwd,
   appearance,
   onSession,
+  onOpenSftp,
 }: {
+  onOpenSftp?: (connection: TerminalConnection) => void;
   connection?: TerminalConnection;
   shell?: LocalShell;
+  cwd?: string;
   appearance: AppearanceSettings;
   onSession?: (sessionId: string | null) => void;
 }) {
@@ -163,7 +169,7 @@ export function TerminalView({
             : await (async () => {
               const chosen = (shell ?? appearance.defaultShell.trim()) || undefined;
               const args = chosen && chosen === appearance.defaultShell.trim() ? splitArgs(appearance.shellArgs) : [];
-              return invoke<string>("create_terminal", { shell: chosen, shellArgs: args });
+              return invoke<string>("create_terminal", { shell: chosen, shellArgs: args, cwd });
             })();
         sessionIdRef.current = sessionId;
         onSessionRef.current?.(sessionId);
@@ -233,7 +239,14 @@ export function TerminalView({
     <div className="terminal-panel">
       <div className="terminal-toolbar">
         <span>{connection ? `${connection.protocol === "telnet" ? "Telnet" : "SSH"} · ${connection.label}` : "Local Terminal"}</span>
-        <span className="status">{status}</span>
+        <span className="terminal-toolbar-right">
+          {connection && connection.protocol !== "telnet" && onOpenSftp && (
+            <button type="button" className="terminal-sftp-button" title="Open SFTP for this host and connect" onClick={() => onOpenSftp(connection)}>
+              <FolderTree size={13} /> SFTP
+            </button>
+          )}
+          <span className="status">{status}</span>
+        </span>
       </div>
       <div className="terminal-host" ref={hostRef} onContextMenu={openContextMenu} />
       {contextMenu && (

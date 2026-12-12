@@ -24,6 +24,7 @@ export interface TerminalTab extends WorkspaceTabBase {
   kind: "terminal";
   connection?: TerminalConnection;
   shell?: LocalShell;
+  cwd?: string;
 }
 
 export type EditorOrigin = "local" | "remote" | "browser";
