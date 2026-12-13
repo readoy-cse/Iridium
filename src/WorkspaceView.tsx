@@ -24,6 +24,7 @@ import NetworkTools from "./NetworkTools";
 import NetworkExtras from "./NetworkExtras";
 import { isExtraTool, NET_TOOLS, type NetTool } from "./netShared";
 import { FileEditor } from "./FileEditor";
+import { SftpPage } from "./SftpPage";
 import { TerminalView, type LocalShell, type TerminalConnection } from "./TerminalView";
 import type { AppearanceSettings } from "./appearance";
 import type {
@@ -60,8 +61,6 @@ export interface WorkspaceViewHandle {
   openLocalFile: () => void;
   openRemoteFile: () => void;
   openRemoteTextFile: (connection: TerminalConnection, path: string) => void;
-  openSftp: (hostId: string) => void;
-  openSftpFull: (hostId: string) => void;
   newTextFile: () => void;
   toggleSplit: () => void;
   openFilePath: (path: string) => void;
@@ -103,16 +102,16 @@ export const WorkspaceView = forwardRef<
     onSplitChange: (split: boolean) => void;
     onAddHost: () => void;
     onActivate: () => void;
+    onHostConnected?: (hostId: string) => void;
     onNotice: (message: string) => void;
     onActiveFileChange?: (path: string | null) => void;
     onActiveNetToolChange?: (tool: NetTool | null) => void;
     onActivePageChange?: (page: PageId | null) => void;
-    onOpenSftp?: (connection: TerminalConnection) => void;
     renderPage: (page: PageId, compact?: boolean) => ReactNode;
     workspaceFolder?: string | null;
     onRevealInExplorer?: (path: string) => void;
   }
->(function WorkspaceView({ appearance, hosts, visible, onSplitChange, onAddHost, onActivate, onNotice, onActiveFileChange, onActiveNetToolChange, onActivePageChange, onOpenSftp, renderPage, workspaceFolder, onRevealInExplorer }, ref) {
+>(function WorkspaceView({ appearance, hosts, visible, onSplitChange, onAddHost, onActivate, onHostConnected, onNotice, onActiveFileChange, onActiveNetToolChange, onActivePageChange, renderPage, workspaceFolder, onRevealInExplorer }, ref) {
   const [panes, setPanes] = useState<Record<PaneId, PaneState>>(initialPanes);
   const [activePaneId, setActivePaneId] = useState<PaneId>("left");
   const [split, setSplit] = useState(false);
@@ -125,6 +124,9 @@ export const WorkspaceView = forwardRef<
   const [remoteError, setRemoteError] = useState("");
   const browserFileRef = useRef<HTMLInputElement>(null);
   const browserOpenPaneRef = useRef<PaneId>("left");
+  const [sftpWidth, setSftpWidth] = useState(() => Number(localStorage.getItem("iridium.sftpPanelWidth")) || 480);
+  const sftpDrag = useRef<{ right: number; width: number } | null>(null);
+  useEffect(() => { localStorage.setItem("iridium.sftpPanelWidth", String(sftpWidth)); }, [sftpWidth]);
   const toggleSplit = useCallback(() => setSplit((current) => !current), []);
   const sessionIds = useRef(new Map<string, string>());
   const panesRef = useRef(panes);
@@ -198,33 +200,16 @@ export const WorkspaceView = forwardRef<
     addTab({ id: crypto.randomUUID(), kind: "page", title, page }, paneId);
   }, [addTab, onActivate]);
 
-  const openSftp = useCallback((_hostId: string) => {
-    setSplit(true);
-    openPage("sftp", "right");
-  }, [openPage]);
-
-  const openSftpFull = useCallback((_hostId: string) => {
+  // Terminal "SFTP" button: dock/undock a remote-only SFTP panel inside THAT terminal tab.
+  // It lives and dies with the tab, so several terminals can each have their own SFTP connection.
+  const toggleTerminalSftp = useCallback((terminalTabId: string) => {
     setPanes((current) => {
-      let sftpTab: WorkspaceTab | null = null;
-      for (const paneId of ["left", "right"] as const) {
-        sftpTab = current[paneId].tabs.find((tab) => tab.kind === "page" && tab.page === "sftp") ?? sftpTab;
-      }
-      if (!sftpTab) return current;
+      const mapTabs = (tabs: WorkspaceTab[]) => tabs.map((tab) => (tab.id === terminalTabId && tab.kind === "terminal" ? { ...tab, sftpOpen: !tab.sftpOpen } : tab));
       return {
-        left: {
-          tabs: [...current.left.tabs.filter((tab) => tab.id !== sftpTab!.id), sftpTab],
-          activeTabId: sftpTab.id,
-        },
-        right: {
-          tabs: current.right.tabs.filter((tab) => tab.id !== sftpTab!.id),
-          activeTabId: current.right.tabs.some((tab) => tab.id === current.right.activeTabId && tab.id !== sftpTab!.id)
-            ? current.right.activeTabId
-            : current.right.tabs.find((tab) => tab.id !== sftpTab!.id)?.id ?? null,
-        },
+        left: { ...current.left, tabs: mapTabs(current.left.tabs) },
+        right: { ...current.right, tabs: mapTabs(current.right.tabs) },
       };
     });
-    setSplit(false);
-    setActivePaneId("left");
   }, []);
 
   const listTerminals = useCallback((): OpenTerminalInfo[] => {
@@ -383,11 +368,9 @@ export const WorkspaceView = forwardRef<
     openLocalFile: () => void openLocalFile(),
     openRemoteFile: () => openRemoteFile(),
     openRemoteTextFile,
-    openSftp,
-    openSftpFull,
     newTextFile: () => newTextFile(),
     toggleSplit,
-  }), [newTextFile, openLocalFile, openRemoteFile, openRemoteTextFile, openSftp, openSftpFull, openTerminal, openNetworkTool, openPage, listTerminals, sendToTerminals, toggleSplit, openFilePath, renamePath, deletePath]);
+  }), [newTextFile, openLocalFile, openRemoteFile, openRemoteTextFile, openTerminal, openNetworkTool, openPage, listTerminals, sendToTerminals, toggleSplit, openFilePath, renamePath, deletePath]);
 
   useEffect(() => onSplitChange(split), [onSplitChange, split]);
 
@@ -823,19 +806,54 @@ export const WorkspaceView = forwardRef<
             return (
               <div {...surfaceProps(tabActive)} aria-hidden={!tabActive || !paneVisible} key={tab.id}>
                 {tab.kind === "terminal" ? (
+                  <div className="terminal-with-sftp">
                   <TerminalView
                     connection={tab.connection}
                     shell={tab.shell}
                     cwd={tab.cwd}
                     appearance={appearance}
-                    onOpenSftp={onOpenSftp}
+                    onOpenSftp={() => toggleTerminalSftp(tab.id)}
                     onSession={(sessionId) => {
-                      if (sessionId) sessionIds.current.set(tab.id, sessionId);
+                      if (sessionId) {
+                        sessionIds.current.set(tab.id, sessionId);
+                        if (tab.connection) onHostConnected?.(tab.connection.hostId);
+                      }
                       else sessionIds.current.delete(tab.id);
                     }}
                   />
+                  {tab.sftpOpen && tab.connection && (
+                    <>
+                    <div
+                      className="terminal-sftp-divider"
+                      role="separator"
+                      aria-orientation="vertical"
+                      onPointerDown={(event) => {
+                        const box = event.currentTarget.parentElement!.getBoundingClientRect();
+                        sftpDrag.current = { right: box.right, width: box.width };
+                        event.currentTarget.setPointerCapture(event.pointerId);
+                      }}
+                      onPointerMove={(event) => {
+                        const drag = sftpDrag.current;
+                        if (!drag) return;
+                        setSftpWidth(Math.round(Math.min(drag.width - 240, Math.max(280, drag.right - event.clientX))));
+                      }}
+                      onPointerUp={() => { sftpDrag.current = null; }}
+                    />
+                    <div className="terminal-sftp-side" style={{ flexBasis: sftpWidth }}>
+                      <SftpPage
+                        hosts={hosts}
+                        request={{ hostId: tab.connection.hostId, nonce: 1 }}
+                        onOpenRemoteText={(connection, path) => openRemoteTextFile(connection, path)}
+                        onOpenFullSftp={() => openPage("sftp")}
+                        onClose={() => toggleTerminalSftp(tab.id)}
+                        compact
+                      />
+                    </div>
+                    </>
+                  )}
+                  </div>
                 ) : tab.kind === "page" ? (
-                  <div className="network-tab">{renderPage(tab.page, paneId === "right" && split)}</div>
+                  <div className="network-tab">{renderPage(tab.page)}</div>
                 ) : tab.kind === "network" ? (
                   <div className="network-tab">
                     {isExtraTool(tab.tool)

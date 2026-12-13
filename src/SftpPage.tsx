@@ -5,8 +5,12 @@ import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
   ArrowDown,
   ArrowUp,
+  ChevronLeft,
+  ChevronRight,
   ChevronUp,
+  FilePen,
   Download,
+  ExternalLink,
   File as FileIcon,
   Folder,
   FolderPlus,
@@ -120,12 +124,14 @@ export function SftpPage({
   request,
   onOpenRemoteText,
   onOpenFullSftp,
+  onClose,
   compact = false,
 }: {
   hosts: WorkspaceHost[];
   request: { hostId: string; nonce: number };
   onOpenRemoteText: (connection: TerminalConnection, path: string) => void;
   onOpenFullSftp?: () => void;
+  onClose?: () => void;
   compact?: boolean;
 }) {
   const sshHosts = useMemo(() => hosts.filter((host) => host.protocol === "ssh"), [hosts]);
@@ -150,7 +156,7 @@ export function SftpPage({
   const pendingConnect = useRef(false);
   const anchors = useRef<Record<Side, string | null>>({ local: null, remote: null });
 
-  const host = sshHosts.find((item) => item.id === hostId) ?? null;
+  const host = sshHosts.find((item) => item.id === (compact && request.hostId ? request.hostId : hostId)) ?? null;
 
   useEffect(() => {
     if (!hostId && sshHosts.length) setHostId(sshHosts[0].id);
@@ -161,16 +167,30 @@ export function SftpPage({
     (side === "local" ? setLocal : setRemote)(update);
   }, []);
 
+  // Back/forward history per pane.
+  const [history, setHistory] = useState<Record<Side, { stack: string[]; index: number }>>({ local: { stack: [], index: -1 }, remote: { stack: [], index: -1 } });
+  const historyMove = useRef<Side | null>(null);
+  const pushHistory = useCallback((side: Side, path: string) => {
+    if (historyMove.current === side) { historyMove.current = null; return; }
+    setHistory((current) => {
+      const entry = current[side];
+      if (entry.stack[entry.index] === path) return current;
+      const stack = [...entry.stack.slice(0, entry.index + 1), path];
+      return { ...current, [side]: { stack, index: stack.length - 1 } };
+    });
+  }, []);
+
   const loadLocal = useCallback(async (path: string) => {
     setPane("local", (pane) => ({ ...pane, loading: true, error: null }));
     try {
       const listing = await invoke<Listing>("sftp_local_list", { path });
       setLocal({ listing, selected: new Set(), loading: false, error: null });
       setLocalPathInput(listing.path);
+      pushHistory("local", listing.path);
     } catch (error) {
       setPane("local", (pane) => ({ ...pane, loading: false, error: errorText(error) }));
     }
-  }, [setPane]);
+  }, [setPane, pushHistory]);
 
   const loadRemote = useCallback(async (path: string, session = sessionRef.current) => {
     if (!session) return;
@@ -180,10 +200,11 @@ export function SftpPage({
       if (sessionRef.current !== session) return;
       setRemote({ listing, selected: new Set(), loading: false, error: null });
       setRemotePathInput(listing.path);
+      pushHistory("remote", listing.path);
     } catch (error) {
       setPane("remote", (pane) => ({ ...pane, loading: false, error: errorText(error) }));
     }
-  }, [setPane]);
+  }, [setPane, pushHistory]);
 
   useEffect(() => {
     void loadLocal("~");
@@ -256,6 +277,14 @@ export function SftpPage({
     const listing = pane(side).listing;
     if (side === "local") void loadLocal(listing?.path ?? "");
     else if (listing) void loadRemote(listing.path);
+  };
+  const stepHistory = (side: Side, delta: -1 | 1) => {
+    const entry = history[side];
+    const index = entry.index + delta;
+    if (index < 0 || index >= entry.stack.length) return;
+    historyMove.current = side;
+    setHistory((current) => ({ ...current, [side]: { ...current[side], index } }));
+    if (side === "local") void loadLocal(entry.stack[index]); else void loadRemote(entry.stack[index]);
   };
   const navigate = (side: Side, path: string) => (side === "local" ? void loadLocal(path) : void loadRemote(path));
 
@@ -608,6 +637,8 @@ export function SftpPage({
           </div>
         </header>
         <div className="sftp-pathbar">
+          <button type="button" title="Back" disabled={!connected || history[side].index <= 0} onClick={() => stepHistory(side, -1)}><ChevronLeft size={14} /></button>
+          <button type="button" title="Forward" disabled={!connected || history[side].index >= history[side].stack.length - 1} onClick={() => stepHistory(side, 1)}><ChevronRight size={14} /></button>
           <button type="button" title="Parent folder" disabled={!connected || !listing || (!listing.parent && listing.parent !== "")} onClick={() => listing && listing.parent !== null && navigate(side, listing.parent)}>
             <ChevronUp size={14} />
           </button>
@@ -622,13 +653,21 @@ export function SftpPage({
           <button type="button" title="Refresh" disabled={!connected || !listing} onClick={() => refresh(side)}><RefreshCw size={14} /></button>
           <button type="button" title="New folder" disabled={!connected || !listing || (side === "local" && !listing.path)} onClick={() => void makeFolder(side)}><FolderPlus size={14} /></button>
           <button type="button" title="Rename" disabled={selection.length !== 1} onClick={() => void renameSelected(side)}><Pencil size={14} /></button>
+          {side === "remote" && (
+            <button type="button" title="Edit file in the text editor" disabled={selection.length !== 1 || selection[0].isDir} onClick={() => openRemoteInEditor(selection[0])}><FilePen size={14} /></button>
+          )}
           <button type="button" title="Delete" disabled={!selection.length} onClick={() => void deleteSelected(side)}><Trash2 size={14} /></button>
         </div>
         <div className="sftp-table-head">
           <span>Name</span><span>Size</span><span>Modified</span>{side === "remote" && <span>Mode</span>}
         </div>
         <div className={`sftp-list ${side}`} role="listbox" aria-multiselectable="true">
-          {!connected && <div className="sftp-empty">Choose a host above and press Connect.</div>}
+          {!connected && (compact ? (
+            <div className="sftp-empty">
+              <p>{connecting ? status ?? "Connecting…" : status ?? "Not connected."}</p>
+              {!connecting && host && <button type="button" className="sftp-connect" onClick={() => void connect()}><Plug size={14} /> {status ? "Retry" : "Connect"}</button>}
+            </div>
+          ) : <div className="sftp-empty">Choose a host above and press Connect.</div>)}
           {connected && state.loading && !listing && <div className="sftp-empty">Loading…</div>}
           {state.error && <div className="sftp-error" role="alert">{state.error}</div>}
           {listing && !listing.entries.length && !state.error && <div className="sftp-empty">This folder is empty.</div>}
@@ -700,10 +739,14 @@ export function SftpPage({
             <Upload size={14} /> Upload files…
           </button>
         )}
+        {compact && onClose && (
+          <button type="button" className="sftp-connect sftp-close" title="Close SFTP panel" aria-label="Close SFTP panel" onClick={onClose}><X size={14} /></button>
+        )}
         {!compact && status && <span className={`sftp-status ${sessionId ? "ok" : ""}`} role="status">{status}</span>}
       </div>
       {!sshHosts.length && <p className="sftp-hint">Save an SSH host first (Home → New host), then pick it here.</p>}
-      <div className="sftp-panes sftp-panes-remote-only">
+      <div className={`sftp-panes${compact ? " sftp-panes-remote-only" : ""}`}>
+        {!compact && renderPane("local")}
         {renderPane("remote")}
       </div>
       {transfer && (
@@ -728,7 +771,7 @@ export function SftpPage({
       <p className="sftp-footnote"><ArrowUp size={11} /><ArrowDown size={11} /> Drop files or folders from Explorer to upload · double-click a file to edit · use Download to choose a local destination · folders transfer recursively</p>
       {compact && onOpenFullSftp && (
         <button type="button" className="sftp-full-page-button" onClick={onOpenFullSftp}>
-          <Link2Off size={12} /> Open full SFTP for this host
+          <ExternalLink size={12} /> Open main SFTP tab (local + remote)
         </button>
       )}
       {dragGhost && <div className="sftp-drag-ghost" style={{ left: dragGhost.x + 14, top: dragGhost.y + 14 }}>{dragGhost.label}</div>}
@@ -743,7 +786,7 @@ export function SftpPage({
               <strong>
                 {prompt.kind === "trust" ? "Trust this host?" : prompt.kind === "password" ? "Password required" : prompt.kind === "passphrase" ? "Key passphrase" : prompt.title}
               </strong>
-              <button type="button" aria-label="Close" onClick={closePrompt}><X size={14} /></button>
+              <button type="button" className="icon-button" aria-label="Close" onClick={closePrompt}><X size={14} /></button>
             </div>
             <div className="sftp-modal-body">
               {prompt.kind === "trust" && (

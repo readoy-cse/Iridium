@@ -62,12 +62,15 @@ import { MultiExec } from "./MultiExec";
 import { TerminalSettings, type ShellInfo } from "./TerminalSettings";
 import type { OpenTerminalInfo } from "./WorkspaceView";
 import type { PageId } from "./workspaceTypes";
+
+const NO_SFTP_REQUEST = { hostId: "", nonce: 0 };
 import { open as choosePrivateKey } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { FileExplorer } from "./FileExplorer";
 import { SftpPage } from "./SftpPage";
+import { HostOsIcon } from "./HostOsIcon";
 import {
   APPEARANCE_STORAGE_KEY,
   CODE_FONT_OPTIONS,
@@ -96,6 +99,8 @@ type Host = {
   protocol: "ssh" | "telnet";
   authMethod: SshAuthMethod;
   privateKeyPath?: string;
+  /** Detected operating system id (e.g. "ubuntu"), filled after the first SSH connect. */
+  os?: string;
 };
 
 type HostGroup = {
@@ -244,6 +249,7 @@ function normalizeHostProfile(value: unknown): Host | null {
     protocol: value.protocol === "telnet" ? "telnet" : "ssh",
     authMethod,
     ...(privateKeyPath ? { privateKeyPath } : {}),
+    ...(typeof value.os === "string" && /^[a-z0-9_-]{1,32}$/.test(value.os) ? { os: value.os } : {}),
   };
 }
 
@@ -280,7 +286,6 @@ function Modal({
 
 function MainApp() {
   const [activePage, setActivePage] = useState<PageId | null>(null);
-  const [sftpRequest, setSftpRequest] = useState({ hostId: "", nonce: 0 });
   const [activeNetTool, setActiveNetTool] = useState<NetTool | null>(null);
   const [collapsing, setCollapsing] = useState(false);
   const [shells, setShells] = useState<ShellInfo[]>([]);
@@ -585,6 +590,24 @@ function MainApp() {
     }
   };
 
+  // After the first SSH connect, learn the server's OS in the background (for the host icon).
+  const osProbed = useRef(new Set<string>());
+  const detectHostOs = (hostId: string) => {
+    const host = hosts.find((item) => item.id === hostId);
+    if (!host || host.protocol !== "ssh" || host.os || osProbed.current.has(hostId) || !isTauriApp()) return;
+    osProbed.current.add(hostId);
+    invoke<string>("detect_host_os", {
+      host: host.address,
+      username: host.username,
+      port: host.port,
+      hostId: host.id,
+      authMethod: host.authMethod,
+      privateKeyPath: host.privateKeyPath ?? null,
+    })
+      .then((os) => setHosts((current) => current.map((item) => (item.id === hostId ? { ...item, os } : item))))
+      .catch(() => undefined);
+  };
+
   const connectToHost = (host: Host) => {
     workspaceRef.current?.openTerminal({
       hostId: host.id,
@@ -865,17 +888,17 @@ function MainApp() {
     ...NET_TOOLS.map((tool): PaletteCommand => ({ id: `net-${tool.id}`, group: "Network tools", label: tool.label, icon: tool.icon, keywords: tool.short, run: () => openNetworkTool(tool.id) })),
   ];
 
-  const renderPage = (page: PageId, compact = false): ReactNode => {
+  const renderPage = (page: PageId): ReactNode => {
+    // Main SFTP tab: full local + remote view, independent of any terminal.
     if (page === "sftp") return (
       <SftpPage
-        key={`${page}-${sftpRequest.hostId}-${sftpRequest.nonce}`}
+        key="sftp-main"
         hosts={hosts}
-        request={sftpRequest}
+        request={NO_SFTP_REQUEST}
         onOpenRemoteText={(connection, path) => workspaceRef.current?.openRemoteTextFile(connection, path)}
-        onOpenFullSftp={() => workspaceRef.current?.openSftpFull(sftpRequest.hostId)}
-        compact={compact}
       />
     );
+
 
     if (page === "monitor") {
       return <div className="feature-page"><h1>Monitor</h1><div className="metric-card"><span>Active sessions</span><strong>{hosts.length ? 1 : 0}</strong></div></div>;
@@ -913,7 +936,7 @@ function MainApp() {
           if (hostId) moveHostBefore(hostId, host.id);
         }}
       >
-        <span className="home-host-icon">{host.protocol === "telnet" ? <Cable size={16} /> : <Server size={16} />}</span>
+        <span className="home-host-icon">{host.protocol === "telnet" ? <Cable size={16} /> : <HostOsIcon os={host.os} size={18} />}</span>
         <div className="home-host-main">
           <strong>{host.name}</strong>
           <span>{host.username ? `${host.username}@` : ""}{host.address}:{host.port}</span>
@@ -1276,7 +1299,7 @@ function MainApp() {
                               >
                                 {host.protocol === "telnet"
                                   ? <Cable size={13} />
-                                  : <SquareTerminal size={13} />}
+                                  : <HostOsIcon os={host.os} size={13} fallback={<SquareTerminal size={13} />} />}
                                 <span>{host.name}</span>
                               </button>
                             ))}
@@ -1414,12 +1437,9 @@ function MainApp() {
             onSplitChange={setWorkspaceSplit}
             onAddHost={openQuickHost}
             onActivate={noop}
+            onHostConnected={detectHostOs}
             onActiveNetToolChange={setActiveNetTool}
             onActivePageChange={setActivePage}
-            onOpenSftp={(connection) => {
-              setSftpRequest((current) => ({ hostId: connection.hostId, nonce: current.nonce + 1 }));
-              workspaceRef.current?.openSftp(connection.hostId);
-            }}
             renderPage={renderPage}
             workspaceFolder={workspaceFolder}
             onRevealInExplorer={showExplorer}

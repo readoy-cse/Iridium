@@ -20,6 +20,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
             #[cfg(windows)]
             hotkey::install(app.handle().clone());
@@ -59,6 +60,7 @@ pub fn run() {
             file_explorer::path_kind,
             sftp::sftp_connect,
             sftp::sftp_disconnect,
+            sftp::detect_host_os,
             sftp::sftp_list,
             sftp::sftp_read_text,
             sftp::sftp_write_text,

@@ -11,7 +11,7 @@ use std::sync::{
 };
 use tauri::{AppHandle, Emitter};
 use windows_sys::Win32::{
-    System::Threading::GetCurrentProcessId,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentProcessId},
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
@@ -95,8 +95,11 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize)
 pub fn install(app: AppHandle) {
     let _ = APP.set(app);
     std::thread::spawn(|| unsafe {
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), std::ptr::null_mut(), 0);
+        // A real module handle is required for low-level hooks on some Windows builds.
+        let module = GetModuleHandleW(std::ptr::null());
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), module, 0);
         if hook.is_null() {
+            eprintln!("Iridium: could not install the Win+Space keyboard hook");
             return;
         }
         let mut message: MSG = std::mem::zeroed();

@@ -25,6 +25,8 @@ export interface TerminalTab extends WorkspaceTabBase {
   connection?: TerminalConnection;
   shell?: LocalShell;
   cwd?: string;
+  /** SFTP side panel docked inside this terminal tab (SSH only). */
+  sftpOpen?: boolean;
 }
 
 export type EditorOrigin = "local" | "remote" | "browser";

@@ -1187,3 +1187,25 @@ button { color: inherit; }
 .sftp-pane.drop-target { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft) inset; }
 .sftp-row.drop-row { background: var(--accent-soft); outline: 1px dashed var(--accent); outline-offset: -1px; }
 .sftp-drag-ghost { position: fixed; z-index: 200; max-width: 260px; padding: 4px 10px; border: 1px solid var(--accent); border-radius: 6px; background: var(--modal-background); color: #fff; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: none; box-shadow: 0 6px 20px #0008; }
+
+/* SFTP side panel opened from a terminal: same chrome as the terminal beside it */
+.sftp-page.sftp-compact { padding: 0; gap: 0; background: var(--terminal-background); }
+.sftp-compact .sftp-toolbar { min-height: 34px; flex-wrap: nowrap; padding: 0 11px; border-bottom: 1px solid var(--border); color: #b4bdca; font-size: 11px; }
+.sftp-compact .sftp-compact-host { font-size: 11px; color: #b4bdca; }
+.sftp-compact .sftp-panes { padding: 0; }
+.sftp-compact .sftp-pane { border: 0; border-radius: 0; background: var(--terminal-background); }
+.sftp-compact .sftp-pane-head { display: none; }
+.sftp-compact .sftp-transfer, .sftp-compact .sftp-hint { margin: 0 8px; }
+.sftp-compact .sftp-full-page-button { width: auto; margin: 6px 8px; flex-shrink: 0; }
+
+/* SFTP docked inside a terminal tab */
+.terminal-with-sftp { width: 100%; height: 100%; display: flex; min-width: 0; min-height: 0; }
+.terminal-with-sftp > .terminal-panel { flex: 1 1 0; min-width: 0; }
+.terminal-sftp-side { flex: 0 0 44%; min-width: 300px; max-width: 70%; display: flex; border-left: 1px solid var(--border); background: var(--terminal-background); }
+.terminal-sftp-side > .sftp-page { flex: 1; min-width: 0; }
+.sftp-close { width: 26px; padding: 0; justify-content: center; }
+.terminal-sftp-side { flex: 0 0 480px; min-width: 280px; max-width: none; border-left: 0; }
+.terminal-sftp-divider { flex: 0 0 5px; cursor: col-resize; background: var(--border); touch-action: none; }
+.terminal-sftp-divider:hover { background: var(--accent); }
+.sftp-compact .sftp-empty { display: grid; justify-items: center; gap: 8px; }
+.sftp-compact .sftp-empty p { margin: 0; }

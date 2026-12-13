@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { Terminal } from "@xterm/xterm";
@@ -75,40 +76,39 @@ export function TerminalView({
   const terminalRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const [status, setStatus] = useState("Starting...");
-  const [contextMenu, setContextMenu] = useState<{ x: number; y: number } | null>(null);
-
+  // Windows Terminal behaviour: right-click copies the selection (and clears it), or pastes when
+  // nothing is selected. The native clipboard plugin avoids WebView2's clipboard permission limits.
   const copySelection = async () => {
-    const selection = terminalRef.current?.getSelection() ?? "";
-    if (!selection) return;
+    const terminal = terminalRef.current;
+    const selection = terminal?.getSelection() ?? "";
+    if (!terminal || !selection) return false;
     try {
-      if (!navigator.clipboard) throw new Error("Clipboard access is unavailable.");
-      await navigator.clipboard.writeText(selection);
+      await writeText(selection);
+      terminal.clearSelection();
       setStatus("Copied to clipboard");
     } catch (error) {
       setStatus(`Clipboard copy failed: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      setContextMenu(null);
     }
+    return true;
   };
 
   const pasteClipboard = async () => {
     try {
-      if (!navigator.clipboard) throw new Error("Clipboard access is unavailable.");
-      const text = await navigator.clipboard.readText();
-      terminalRef.current?.paste(text);
+      const text = await readText();
+      if (text) terminalRef.current?.paste(text);
     } catch (error) {
       setStatus(`Clipboard paste failed: ${error instanceof Error ? error.message : String(error)}`);
-    } finally {
-      setContextMenu(null);
     }
   };
 
+  const copyRef = useRef(copySelection);
+  const pasteRef = useRef(pasteClipboard);
+  copyRef.current = copySelection;
+  pasteRef.current = pasteClipboard;
+
   const openContextMenu = (event: MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
-    setContextMenu({
-      x: Math.max(8, Math.min(event.clientX, window.innerWidth - 158)),
-      y: Math.max(8, Math.min(event.clientY, window.innerHeight - 82)),
-    });
+    void (terminalRef.current?.hasSelection() ? copyRef.current() : pasteRef.current());
   };
 
   useEffect(() => {
@@ -133,6 +133,24 @@ export function TerminalView({
     terminal.open(hostRef.current);
     fitAddon.fit();
     terminalRef.current = terminal;
+    // Windows Terminal shortcuts: Ctrl+C copies only when text is selected (otherwise it stays
+    // the interrupt), Ctrl+Shift+C / Ctrl+Insert always copy, Ctrl+V / Ctrl+Shift+V / Shift+Insert paste.
+    terminal.attachCustomKeyEventHandler((event) => {
+      if (event.type !== "keydown") return true;
+      const key = event.key.toLowerCase();
+      const ctrl = event.ctrlKey && !event.altKey && !event.metaKey;
+      if ((ctrl && key === "c" && (event.shiftKey || terminal.hasSelection())) || (ctrl && key === "insert")) {
+        event.preventDefault();
+        void copyRef.current();
+        return false;
+      }
+      if ((ctrl && key === "v") || (event.shiftKey && !ctrl && key === "insert")) {
+        event.preventDefault();
+        void pasteRef.current();
+        return false;
+      }
+      return true;
+    });
     fitRef.current = fitAddon;
 
     const unlisteners: UnlistenFn[] = [];
@@ -241,7 +259,7 @@ export function TerminalView({
         <span>{connection ? `${connection.protocol === "telnet" ? "Telnet" : "SSH"} · ${connection.label}` : "Local Terminal"}</span>
         <span className="terminal-toolbar-right">
           {connection && connection.protocol !== "telnet" && onOpenSftp && (
-            <button type="button" className="terminal-sftp-button" title="Open SFTP for this host and connect" onClick={() => onOpenSftp(connection)}>
+            <button type="button" className="terminal-sftp-button" title="Show or hide the SFTP panel for this terminal" onClick={() => onOpenSftp(connection)}>
               <FolderTree size={13} /> SFTP
             </button>
           )}
@@ -249,24 +267,6 @@ export function TerminalView({
         </span>
       </div>
       <div className="terminal-host" ref={hostRef} onContextMenu={openContextMenu} />
-      {contextMenu && (
-        <div
-          className="terminal-context-backdrop"
-          onMouseDown={() => setContextMenu(null)}
-          onContextMenu={(event) => { event.preventDefault(); event.stopPropagation(); }}
-        >
-          <div
-            className="terminal-context-menu"
-            role="menu"
-            aria-label="Terminal context menu"
-            style={{ left: contextMenu.x, top: contextMenu.y }}
-            onMouseDown={(event) => event.stopPropagation()}
-          >
-            <button type="button" role="menuitem" disabled={!terminalRef.current?.hasSelection()} onClick={() => void copySelection()}>Copy</button>
-            <button type="button" role="menuitem" onClick={() => void pasteClipboard()}>Paste</button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }

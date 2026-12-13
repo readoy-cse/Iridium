@@ -13,7 +13,8 @@ Status: implemented as a native client (`src-tauri/src/sftp.rs`, UI in `src/Sftp
 
 ## Drag and drop and terminal shortcut
 - Pointer-based drag (HTML5 DnD does not work while Tauri native file drop is on): drag rows between panes to upload/download, or onto a folder row to transfer into it; dragging onto a folder in the same pane moves the items. Files dragged in from Windows Explorer onto the remote pane (or a remote folder) upload; `App.tsx` skips its open-in-editor drop handler when the drop lands on `.sftp-page`.
-- SSH terminals have an SFTP button in their toolbar: it opens the SFTP tab, selects that host and connects immediately (`onOpenSftp` -> `sftpRequest` in `App.tsx`).
+- SSH terminals have an SFTP button in their toolbar. It docks a remote-only SFTP panel INSIDE that terminal tab (`TerminalTab.sftpOpen`, rendered in `WorkspaceView` as `.terminal-sftp-side`), connected to that terminal's own host. It belongs to the tab: switching to another tab hides it, the pane split is not used, and every SSH terminal can have its own panel and connection at the same time. The X button or the SFTP button closes it (and disconnects). Its "Open main SFTP tab" button switches to the main tab. Remote pane has back/forward/parent buttons and an edit button.
+- The main SFTP tab (`sftp`) is always the full local + remote two-pane view and is independent of terminals.
 
 ## Limits
 - Uploads and downloads overwrite existing files without asking; no resume, no queue (one transfer at a time), no chmod, .

@@ -418,6 +418,57 @@ pub async fn sftp_disconnect(
     Ok(())
 }
 
+/// Picks the distribution id out of an os-release file ("ID=ubuntu" -> "ubuntu").
+fn parse_os_release(text: &str) -> Option<String> {
+    let value = |key: &str| {
+        text.lines().find_map(|line| {
+            line.strip_prefix(key)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(|rest| rest.trim().trim_matches('"').trim_matches('\'').to_ascii_lowercase())
+        })
+    };
+    let id = value("ID").filter(|id| !id.is_empty())?;
+    // Derivatives (e.g. ID=pop, ID_LIKE="ubuntu debian") keep their own id; the UI falls back to a generic icon.
+    Some(id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(32).collect())
+}
+
+/// Connects the same way SFTP does (agent/key/saved password, known_hosts), reads the
+/// operating system name from the server and disconnects. Used for the host icons.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn detect_host_os(
+    host: String,
+    username: String,
+    port: u16,
+    host_id: String,
+    auth_method: String,
+    private_key_path: Option<String>,
+    manager: State<'_, SftpManager>,
+) -> Result<String, String> {
+    let connected = sftp_connect(
+        host, username, port, host_id, auth_method, private_key_path, None, None, false, manager.clone(),
+    )
+    .await?;
+    let result = async {
+        let connection = manager.session(&connected.session_id)?;
+        if let Ok(bytes) = connection.sftp.read("/etc/os-release").await {
+            if let Some(id) = parse_os_release(&String::from_utf8_lossy(&bytes[..bytes.len().min(8192)])) {
+                return Ok(id);
+            }
+        }
+        if connection.sftp.metadata("/System/Library/CoreServices/SystemVersion.plist").await.is_ok() {
+            return Ok("macos".to_string());
+        }
+        if connection.sftp.metadata("/etc/freebsd-version").await.is_ok() {
+            return Ok("freebsd".to_string());
+        }
+        Ok("linux".to_string())
+    }
+    .await;
+    let _ = sftp_disconnect(connected.session_id, manager).await;
+    result
+}
+
 // ---------------------------------------------------------------------------------------------
 // Listings
 // ---------------------------------------------------------------------------------------------
@@ -1121,6 +1172,13 @@ pub fn sftp_cancel_transfer(transfer_id: String, manager: State<'_, SftpManager>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_release_id_is_parsed() {
+        assert_eq!(parse_os_release("NAME=\"Ubuntu\"\nID=ubuntu\nID_LIKE=debian\n"), Some("ubuntu".to_string()));
+        assert_eq!(parse_os_release("NAME=\"CentOS Linux\"\nID=\"centos\"\n"), Some("centos".to_string()));
+        assert_eq!(parse_os_release("PRETTY_NAME=x\n"), None);
+    }
 
     #[test]
     fn remote_parent_walks_up_to_root() {
