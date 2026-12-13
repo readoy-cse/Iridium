@@ -37,7 +37,7 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Iridium ${{ github.ref_name }}"
-          releaseBody: "Download the Windows installer below."
-          releaseDraft: true
+          generateReleaseNotes: true
+          releaseDraft: false
           prerelease: false
           args: --target x86_64-pc-windows-msvc
