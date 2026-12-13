@@ -33,7 +33,7 @@ jobs:
       - name: Build and publish Tauri release
         uses: tauri-apps/tauri-action@v1
         env:
-          GITHUB_TOKEN: ${{ secrets.IRIDIUM_GH_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Iridium ${{ github.ref_name }}"
